@@ -1,0 +1,23 @@
+[package]
+name = "relay-rs"
+version = "1.0.0"
+edition = "2021"
+description = "Relay: small-group unified messaging (email, SMS via Google Voice, Matrix) — Rust port"
+license = "MIT"
+
+[[bin]]
+name = "relay-rs"
+path = "src/main.rs"
+
+# Minimal crates only (port plan): SQLite, TLS, JSON. HTTP, MIME, iCal,
+# dates and 9P are hand-rolled in src/. rustls/webpki-roots arrive with the
+# scaffold so the lockfile is settled before the smtp/imap/matrix units.
+[dependencies]
+rusqlite = { version = "0.31", features = ["bundled"] }
+rustls = "0.23"
+webpki-roots = "0.26"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 2

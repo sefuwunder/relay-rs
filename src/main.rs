@@ -1,0 +1,53 @@
+// Relay — small-group unified messaging: email, SMS (Google Voice
+// gateways), Matrix. Rust port of the Bun app (drop-in: same port 3006,
+// same REST API, same ./data/relay.db + config.json, same public/).
+// Private data lives in gitignored ./data and is never pushed.
+
+use relay_rs::app::{handle, AppState};
+use relay_rs::config::{parse_port, Settings};
+use relay_rs::http::handle_connection;
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+fn main() {
+    let port = match parse_port(std::env::var("PORT").ok().as_deref()) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("relay: {e}");
+            std::process::exit(1);
+        }
+    };
+    // Same relative layout as the Bun server: ./data, ./public from cwd.
+    let data_dir = PathBuf::from("./data");
+    let public_dir = PathBuf::from("./public");
+    // openDb() mkdirs ./data in the TS; the DB itself arrives with db.rs.
+    if let Err(e) = std::fs::create_dir_all(&data_dir) {
+        eprintln!("relay: cannot create ./data: {e}");
+        std::process::exit(1);
+    }
+    let settings = Settings::load(&data_dir.join("config.json"));
+    let state = Arc::new(AppState::new(public_dir, data_dir, settings));
+
+    let listener = match TcpListener::bind(("0.0.0.0", port)) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("relay: cannot listen on port {port}: {e}");
+            std::process::exit(1);
+        }
+    };
+    let actual = listener.local_addr().map(|a| a.port()).unwrap_or(port);
+    println!("relay listening on http://localhost:{actual}");
+
+    for stream in listener.incoming() {
+        match stream {
+            Ok(stream) => {
+                let state = Arc::clone(&state);
+                std::thread::spawn(move || {
+                    handle_connection(stream, |req| handle(&state, req));
+                });
+            }
+            Err(e) => eprintln!("relay: accept failed: {e}"),
+        }
+    }
+}
