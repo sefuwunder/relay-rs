@@ -38,7 +38,8 @@ verbatim):
 
 - [x] 1. Scaffold: Cargo project, hand-rolled HTTP/1.1 skeleton, static
   `public/` serving + SPA fallback, `GET /api/status`, env/config parity
-- [ ] 2. `db.rs` — schema + migrations parity, kv/settings, seed rules
+- [x] 2. `db.rs` — schema + migrations parity (14 tables), contacts /
+  staged / conversations / messages / attachments / appointments / kv
 - [ ] 3. `dates.rs` + `ical.rs` + `calfeed.rs`
 - [ ] 4. `commitments.rs` + `nudges.rs`
 - [ ] 5. `smtp.rs`
@@ -53,7 +54,8 @@ verbatim):
 - [ ] 14. Hardening + cutover doc
 
 Until the port completes, the Bun app remains the one to run; relay-rs
-only answers `/api/status` and serves the frontend shell.
+only answers `/api/status` (counting contacts in the real DB, which
+it opens and migrates at boot) and serves the frontend shell.
 
 ## Tests
 

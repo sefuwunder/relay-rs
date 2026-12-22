@@ -5,6 +5,7 @@
 
 use relay_rs::app::{handle, AppState};
 use relay_rs::config::{parse_port, Settings};
+use relay_rs::db::Db;
 use relay_rs::http::handle_connection;
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -21,13 +22,16 @@ fn main() {
     // Same relative layout as the Bun server: ./data, ./public from cwd.
     let data_dir = PathBuf::from("./data");
     let public_dir = PathBuf::from("./public");
-    // openDb() mkdirs ./data in the TS; the DB itself arrives with db.rs.
-    if let Err(e) = std::fs::create_dir_all(&data_dir) {
-        eprintln!("relay: cannot create ./data: {e}");
-        std::process::exit(1);
-    }
+    // openDb("./data/relay.db") then bootSettings(), as in server.ts.
+    let db = match Db::open(&data_dir.join("relay.db")) {
+        Ok(db) => db,
+        Err(e) => {
+            eprintln!("relay: cannot open ./data/relay.db: {e}");
+            std::process::exit(1);
+        }
+    };
     let settings = Settings::load(&data_dir.join("config.json"));
-    let state = Arc::new(AppState::new(public_dir, data_dir, settings));
+    let state = Arc::new(AppState::new(public_dir, data_dir, settings).with_db(db));
 
     let listener = match TcpListener::bind(("0.0.0.0", port)) {
         Ok(l) => l,

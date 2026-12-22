@@ -55,10 +55,7 @@ impl Request {
 
     fn wants_close(&self) -> bool {
         let conn = self.header("connection").unwrap_or("");
-        let has = |tok: &str| {
-            conn.split(',')
-                .any(|t| t.trim().eq_ignore_ascii_case(tok))
-        };
+        let has = |tok: &str| conn.split(',').any(|t| t.trim().eq_ignore_ascii_case(tok));
         if has("close") {
             return true;
         }
@@ -134,7 +131,7 @@ pub fn http_date(unix_secs: i64) -> String {
     let days = unix_secs.div_euclid(86400);
     let secs = unix_secs.rem_euclid(86400);
     let weekday = DAYS[days.rem_euclid(7) as usize]; // 1970-01-01 was Thursday
-    // Civil-from-days (Howard Hinnant's algorithm).
+                                                     // Civil-from-days (Howard Hinnant's algorithm).
     let z = days + 719468;
     let era = z.div_euclid(146097);
     let doe = z.rem_euclid(146097);
@@ -321,10 +318,7 @@ fn read_exact_capped(reader: &mut impl Read, n: usize) -> io::Result<Vec<u8>> {
     Ok(body)
 }
 
-pub fn read_request(
-    reader: &mut BufReader<TcpStream>,
-    writer: &mut TcpStream,
-) -> ReadOutcome {
+pub fn read_request(reader: &mut BufReader<TcpStream>, writer: &mut TcpStream) -> ReadOutcome {
     let bad = |msg: &str| ReadOutcome::Reject(Response::error(400, msg));
     // Skip stray blank lines before the request line (RFC 9112 §2.2).
     let mut request_line = loop {
@@ -498,7 +492,9 @@ where
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(60)));
     let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(60)));
-    let Ok(mut writer) = stream.try_clone() else { return };
+    let Ok(mut writer) = stream.try_clone() else {
+        return;
+    };
     let mut reader = BufReader::with_capacity(16 * 1024, stream);
     loop {
         match read_request(&mut reader, &mut writer) {
@@ -532,12 +528,18 @@ mod tests {
     #[test]
     fn target_normalization() {
         assert_eq!(split_target("/"), ("/".into(), "".into()));
-        assert_eq!(split_target("/app.js?v=2"), ("/app.js".into(), "v=2".into()));
+        assert_eq!(
+            split_target("/app.js?v=2"),
+            ("/app.js".into(), "v=2".into())
+        );
         assert_eq!(split_target("/../data/config.json").0, "/data/config.json");
         assert_eq!(split_target("/a/./b/../c").0, "/a/c");
         assert_eq!(split_target("/%2e%2e/data").0, "/data");
         assert_eq!(split_target("/a//b").0, "/a/b");
-        assert_eq!(split_target("http://localhost:3006/api/status").0, "/api/status");
+        assert_eq!(
+            split_target("http://localhost:3006/api/status").0,
+            "/api/status"
+        );
         // Percent-encoding survives (encoded pathname, like new URL()).
         assert_eq!(split_target("/%61pp.js").0, "/%61pp.js");
         assert_eq!(split_target("/conversations/").0, "/conversations/");

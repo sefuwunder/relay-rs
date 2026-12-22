@@ -18,8 +18,8 @@ use std::fs;
 use std::path::Path;
 
 pub const DEFAULT_PORT: u16 = 3006;
-/// Contacts cap, and people-per-group cap (you included). `MAX_PEOPLE` in db.ts.
-pub const MAX_PEOPLE: i64 = 8;
+/// Contacts cap, and people-per-group cap (you included). Defined in db.
+pub use crate::db::MAX_PEOPLE;
 
 const SECTIONS: [&str; 5] = ["smtp", "imap", "matrix", "google", "calendar"];
 
@@ -28,7 +28,9 @@ const SECTIONS: [&str; 5] = ["smtp", "imap", "matrix", "google", "calendar"];
 /// truncated by the bind). NaN / out-of-range is a startup error, as it is
 /// for `Bun.serve`.
 pub fn parse_port(raw: Option<&str>) -> Result<u16, String> {
-    let Some(s) = raw else { return Ok(DEFAULT_PORT) };
+    let Some(s) = raw else {
+        return Ok(DEFAULT_PORT);
+    };
     if s.is_empty() {
         return Ok(DEFAULT_PORT);
     }
@@ -67,7 +69,9 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { value: default_settings() }
+        Settings {
+            value: default_settings(),
+        }
     }
 }
 
@@ -84,7 +88,9 @@ impl Settings {
         let mut merged = default_settings();
         let out = merged.as_object_mut().expect("defaults are an object");
         for section in SECTIONS {
-            let Some(incoming) = file.get(section) else { continue };
+            let Some(incoming) = file.get(section) else {
+                continue;
+            };
             let base = out
                 .get_mut(section)
                 .and_then(Value::as_object_mut)
@@ -129,11 +135,7 @@ impl Settings {
     }
 
     pub fn set(&mut self, section: &str, field: &str, v: Value) {
-        if let Some(obj) = self
-            .value
-            .get_mut(section)
-            .and_then(Value::as_object_mut)
-        {
+        if let Some(obj) = self.value.get_mut(section).and_then(Value::as_object_mut) {
             obj.insert(field.to_string(), v);
         }
     }

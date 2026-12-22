@@ -12,10 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 fn fixture() -> (PathBuf, u16) {
-    let root = std::env::temp_dir().join(format!(
-        "relay-rs-http-test-{}",
-        std::process::id()
-    ));
+    let root = std::env::temp_dir().join(format!("relay-rs-http-test-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     let public = root.join("public");
     let data = root.join("data");
@@ -68,12 +65,18 @@ fn scaffold_over_socket() {
         "GET /api/status HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
     );
     assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{resp}");
-    assert!(resp.contains("Content-Type: application/json\r\n"), "{resp}");
+    assert!(
+        resp.contains("Content-Type: application/json\r\n"),
+        "{resp}"
+    );
     assert!(resp.contains("\"smtp\":true"), "{resp}");
     assert!(resp.contains("\"contacts\":0"), "{resp}");
     assert!(resp.contains("\"maxPeople\":8"), "{resp}");
 
-    let resp = raw(port, "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    let resp = raw(
+        port,
+        "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+    );
     assert!(resp.contains("Content-Type: text/html\r\n"), "{resp}");
     assert!(resp.contains("Cache-Control: no-cache\r\n"), "{resp}");
     assert!(resp.ends_with("<html>relay</html>"), "{resp}");

@@ -10,11 +10,12 @@
 //! Later units add the API routes above the static tail, in TS order.
 
 use crate::config::{Settings, MAX_PEOPLE};
+use crate::db::Db;
 use crate::http::{Request, Response};
 use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 /// `lastPoll` in server.ts.
 #[derive(Clone, Debug, Default, Serialize)]
@@ -32,6 +33,9 @@ pub struct AppState {
     pub data_dir: PathBuf,
     pub settings: RwLock<Settings>,
     pub last_poll: Mutex<LastPoll>,
+    /// Opened at boot by main (schema + migrations, like openDb). None in
+    /// tests that only exercise static/status against fixture dirs.
+    pub db: Option<Arc<Db>>,
 }
 
 impl AppState {
@@ -41,7 +45,13 @@ impl AppState {
             data_dir,
             settings: RwLock::new(settings),
             last_poll: Mutex::new(LastPoll::default()),
+            db: None,
         }
+    }
+
+    pub fn with_db(mut self, db: Db) -> AppState {
+        self.db = Some(Arc::new(db));
+        self
     }
 
     pub fn config_path(&self) -> PathBuf {
@@ -68,10 +78,9 @@ pub fn content_type(path: &str) -> &'static str {
     }
 }
 
-/// `countActiveContacts()` against the existing DB file, read-only.
-/// The schema/migrations unit (db.rs) takes over opening the DB properly;
-/// until then a missing DB simply means no contacts yet, and an existing
-/// DB is never created, migrated, or written by the scaffold.
+/// `countActiveContacts()` against an existing DB file, read-only.
+/// Fallback for states built without an opened Db (tests); main always
+/// opens the DB at boot and status counts through it.
 pub fn count_active_contacts(db_path: &Path) -> Result<i64, String> {
     if !db_path.exists() {
         return Ok(0);
@@ -103,7 +112,11 @@ struct StatusResponse {
 }
 
 fn status(state: &AppState) -> Response {
-    let contacts = match count_active_contacts(&state.db_path()) {
+    let counted = match &state.db {
+        Some(db) => db.count_active_contacts().map_err(|e| e.0),
+        None => count_active_contacts(&state.db_path()),
+    };
+    let contacts = match counted {
         Ok(n) => n,
         Err(e) => return Response::error(500, &e),
     };
@@ -132,10 +145,9 @@ fn serve_static(state: &AppState, rel: &str) -> Option<Response> {
         return None;
     }
     match fs::read(&canonical) {
-        Ok(bytes) => Some(
-            Response::new(200, content_type(rel), bytes)
-                .header("Cache-Control", "no-cache"),
-        ),
+        Ok(bytes) => {
+            Some(Response::new(200, content_type(rel), bytes).header("Cache-Control", "no-cache"))
+        }
         Err(e) => Some(Response::error(500, &e.to_string())),
     }
 }
@@ -168,11 +180,8 @@ mod tests {
     use serde_json::json;
 
     fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "relay-rs-app-test-{}-{}",
-            std::process::id(),
-            tag
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("relay-rs-app-test-{}-{}", std::process::id(), tag));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -270,8 +279,14 @@ mod tests {
 
         // Unknown non-api path -> SPA fallback; "/api" without trailing
         // slash is non-api to the TS startsWith check too.
-        assert_eq!(handle(&state, &req("GET", "/conversations/abc")).body, b"<html>relay</html>");
-        assert_eq!(handle(&state, &req("GET", "/api")).body, b"<html>relay</html>");
+        assert_eq!(
+            handle(&state, &req("GET", "/conversations/abc")).body,
+            b"<html>relay</html>"
+        );
+        assert_eq!(
+            handle(&state, &req("GET", "/api")).body,
+            b"<html>relay</html>"
+        );
 
         // Unknown api path -> 404 json; wrong method on status falls
         // through to the same 404 (no static file named that).
