@@ -6,6 +6,10 @@
 //! `./data` and is never pushed.
 
 pub mod app;
+pub mod calfeed;
 pub mod config;
+pub mod dates;
 pub mod db;
 pub mod http;
+pub mod ical;
+pub mod tz;

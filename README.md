@@ -40,7 +40,11 @@ verbatim):
   `public/` serving + SPA fallback, `GET /api/status`, env/config parity
 - [x] 2. `db.rs` — schema + migrations parity (14 tables), contacts /
   staged / conversations / messages / attachments / appointments / kv
-- [ ] 3. `dates.rs` + `ical.rs` + `calfeed.rs`
+- [x] 3. `dates.rs` + `ical.rs` + `calfeed.rs` — fuzzy date parser /
+  meeting + affirmation detection, ICS build/parse + RRULE expansion,
+  calendar-feed fetch (same-scheme redirects, 15s / 5 MB caps) with
+  contact matching and import preview; `tz.rs` reads the system
+  zoneinfo database for local + `TZID=` wall times
 - [ ] 4. `commitments.rs` + `nudges.rs`
 - [ ] 5. `smtp.rs`
 - [ ] 6. `imap.rs` core (connect, fetch, MIME parse, GV stripping)
