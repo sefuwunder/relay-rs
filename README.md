@@ -45,8 +45,18 @@ verbatim):
   calendar-feed fetch (same-scheme redirects, 15s / 5 MB caps) with
   contact matching and import preview; `tz.rs` reads the system
   zoneinfo database for local + `TZID=` wall times
-- [ ] 4. `commitments.rs` + `nudges.rs`
-- [ ] 5. `smtp.rs`
+- [x] 4. `commitments.rs` + `nudges.rs` — commitment/decision CRUD,
+  deterministic suggestion heuristics, adaptive phrasing loop (3 confirms
+  teach / 3 dismissals retire / 6 revive, global promotion, 90-day decay),
+  JSON/CSV export; unanswered/stale/staged-followup nudges with
+  snooze/dismiss. The TS heuristics are regexes, so `commitments.rs`
+  carries a small hand-rolled backtracking engine for exactly the
+  constructs they use
+- [x] 5. `smtp.rs` — plain / STARTTLS / implicit-TLS send + validate,
+  AUTH LOGIN, MIME build (dot-stuffing, multipart attachments, base64
+  chunking), Google Voice gateway addressing. STARTTLS upgrades the live
+  socket (the Bun original reconnects with implicit TLS, which cannot
+  work against a real 587 server); AUTH errors never echo credentials
 - [ ] 6. `imap.rs` core (connect, fetch, MIME parse, GV stripping)
 - [ ] 7. `imap.rs` rest (attachments, Sent scan, GV thread lookup)
 - [ ] 8. `matrix.rs` + `google.rs`

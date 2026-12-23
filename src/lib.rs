@@ -7,9 +7,12 @@
 
 pub mod app;
 pub mod calfeed;
+pub mod commitments;
 pub mod config;
 pub mod dates;
 pub mod db;
 pub mod http;
 pub mod ical;
+pub mod nudges;
+pub mod smtp;
 pub mod tz;
