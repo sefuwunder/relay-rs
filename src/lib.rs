@@ -13,6 +13,7 @@ pub mod dates;
 pub mod db;
 pub mod http;
 pub mod ical;
+pub mod imap;
 pub mod nudges;
 pub mod smtp;
 pub mod tz;

@@ -57,8 +57,18 @@ verbatim):
   chunking), Google Voice gateway addressing. STARTTLS upgrades the live
   socket (the Bun original reconnects with implicit TLS, which cannot
   work against a real 587 server); AUTH errors never echo credentials
-- [ ] 6. `imap.rs` core (connect, fetch, MIME parse, GV stripping)
-- [ ] 7. `imap.rs` rest (attachments, Sent scan, GV thread lookup)
+- [x] 6. `imap.rs` core — implicit-TLS connect/LOGIN/SELECT, UID
+  SEARCH, envelope/snippet/return-path fetch with literal merging,
+  starred + unseen (marks \Seen), RFC 2047 headers, MIME text decode
+  (base64/quoted-printable), Google Voice number/footer handling,
+  email quote stripping
+- [x] 7. `imap.rs` rest — attachment extraction (RFC 2231 filenames,
+  nested multipart, size gates), Sent-folder discovery + UID-watermark
+  sent-mail scan, sent-contact and GV SMS harvesting, GV thread-head
+  lookup, latest-email-with, Message-ID envelope lookup, missed-call
+  parsing. Charset decoding covers UTF-8/16 and the common
+  single-byte encodings; an unsupported label (shift_jis, gbk) takes
+  the TS unknown-label fallback
 - [ ] 8. `matrix.rs` + `google.rs`
 - [ ] 9. Server routes I (contacts, conversations, messages, groups)
 - [ ] 10. Server routes II (files, appointments/diary, calendar sync)
