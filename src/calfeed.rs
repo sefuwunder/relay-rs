@@ -4,20 +4,15 @@
 //! triggers manually. The feed URL is a secret: it is never logged, and
 //! error messages never contain it.
 //!
-//! The TS uses `fetch`; here the HTTP/1.1 client is hand-rolled and HTTPS
-//! goes through rustls + webpki-roots (the plan's TLS crates). We do not
-//! advertise gzip, so a conforming server replies identity-encoded (Bun's
-//! fetch decompresses transparently; a server that force-gzips regardless
-//! of Accept-Encoding would need an inflate we don't carry).
+//! The TS uses `fetch`; here the shared hand-rolled client in
+//! `fetch.rs` does the wire work, with this module's stricter redirect
+//! policy (5 hops, same scheme only) and error strings on top.
 
 use crate::db::{Contact, Db};
-use crate::http::split_target;
+use crate::fetch::{fetch_once, parse_url, resolve_url, BodyMode, FetchErrorKind, Request};
 use crate::ical::{expand_recurrence, parse_ics, CalEvent};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Feed fetch timeout and response cap.
@@ -66,461 +61,11 @@ pub fn dedupe_key(uid: &str, start: &str) -> String {
     format!("{uid}::{start}")
 }
 
-// ---------- URL (the `new URL()` subset a feed address needs) ----------
-
-#[derive(Clone, Debug)]
-struct Url {
-    scheme: String, // "http" | "https" (others rejected by caller)
-    host: String,   // lowercased; IPv6 literals keep their brackets
-    port: Option<u16>,
-    path: String, // normalized, always starts with '/'
-    query: Option<String>,
-    userinfo: Option<String>,
-}
-
-impl Url {
-    fn effective_port(&self) -> u16 {
-        self.port
-            .unwrap_or(if self.scheme == "https" { 443 } else { 80 })
-    }
-    fn host_header(&self) -> String {
-        match self.port {
-            Some(p) => format!("{}:{p}", self.host),
-            None => self.host.clone(),
-        }
-    }
-    fn request_target(&self) -> String {
-        match &self.query {
-            Some(q) => format!("{}?{q}", self.path),
-            None => self.path.clone(),
-        }
-    }
-}
-
-/// Strip tab/CR/LF anywhere and trim leading/trailing C0-or-space, as the
-/// URL parser does before anything else.
-fn clean_url_input(s: &str) -> String {
-    let stripped: String = s.chars().filter(|c| !matches!(c, '\t' | '\r' | '\n')).collect();
-    stripped
-        .trim_matches(|c: char| (c as u32) <= 0x20)
-        .to_string()
-}
-
-/// Parse an absolute URL. Only the shape is validated here; the caller
-/// checks the scheme (so `ftp://…` gets its own error message, as in TS).
-fn parse_url(raw: &str) -> Option<Url> {
-    let s = clean_url_input(raw);
-    let colon = s.find(':')?;
-    let scheme = &s[..colon];
-    if scheme.is_empty()
-        || !scheme.chars().next().unwrap().is_ascii_alphabetic()
-        || !scheme
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-    {
-        return None;
-    }
-    let scheme = scheme.to_ascii_lowercase();
-    let rest = &s[colon + 1..];
-    if scheme != "http" && scheme != "https" {
-        // Still a parseable URL in JS; hand back a shell for the scheme
-        // check. (Opaque-path URLs never reach the fetch.)
-        return Some(Url {
-            scheme,
-            host: String::new(),
-            port: None,
-            path: "/".to_string(),
-            query: None,
-            userinfo: None,
-        });
-    }
-    // Special schemes: backslashes count as slashes outside the query.
-    let (before_q, query) = match rest.split_once('?') {
-        Some((a, q)) => (a.replace('\\', "/"), Some(q.split('#').next().unwrap_or("").to_string())),
-        None => (
-            rest.split('#').next().unwrap_or("").replace('\\', "/"),
-            None,
-        ),
-    };
-    let after_slashes = before_q.strip_prefix("//")?;
-    let (authority, path) = match after_slashes.find('/') {
-        Some(i) => (&after_slashes[..i], &after_slashes[i..]),
-        None => (after_slashes, "/"),
-    };
-    let (userinfo, hostport) = match authority.rsplit_once('@') {
-        Some((u, h)) => (Some(u.to_string()), h),
-        None => (None, authority),
-    };
-    let (host, port) = parse_hostport(hostport)?;
-    if host.is_empty() {
-        return None;
-    }
-    let port = port.filter(|p| {
-        !((scheme == "http" && *p == 80) || (scheme == "https" && *p == 443))
-    });
-    let (path, _) = split_target(path);
-    Some(Url {
-        scheme,
-        host,
-        port,
-        path: encode_path_spaces(&path),
-        query,
-        userinfo,
-    })
-}
-
-fn parse_hostport(s: &str) -> Option<(String, Option<u16>)> {
-    if let Some(rest) = s.strip_prefix('[') {
-        let end = rest.find(']')?;
-        let host = format!("[{}]", rest[..end].to_ascii_lowercase());
-        let tail = &rest[end + 1..];
-        if tail.is_empty() {
-            return Some((host, None));
-        }
-        let port = tail.strip_prefix(':')?;
-        return Some((host, Some(parse_port(port)?)));
-    }
-    match s.rsplit_once(':') {
-        Some((host, port)) if !port.is_empty() => {
-            Some((check_host(host)?, Some(parse_port(port)?)))
-        }
-        Some((host, _)) => Some((check_host(host)?, None)),
-        None => Some((check_host(s)?, None)),
-    }
-}
-
-fn check_host(host: &str) -> Option<String> {
-    // Forbidden host code points (URL spec) and spaces: `new URL` throws.
-    if host
-        .chars()
-        .any(|c| (c as u32) <= 0x20 || matches!(c, '#' | '/' | ':' | '<' | '>' | '?' | '@' | '[' | '\\' | ']' | '^' | '|'))
-    {
-        return None;
-    }
-    Some(host.to_ascii_lowercase())
-}
-
-fn parse_port(s: &str) -> Option<u16> {
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let p: u32 = s.parse().ok()?;
-    if p > 65535 {
-        return None;
-    }
-    Some(p as u16)
-}
-
-fn encode_path_spaces(path: &str) -> String {
-    path.replace(' ', "%20")
-}
-
-/// `new URL(loc, base)` for redirect Locations.
-fn resolve_url(base: &Url, loc: &str) -> Option<Url> {
-    let loc = clean_url_input(loc);
-    if loc.is_empty() {
-        return Some(base.clone());
-    }
-    // Absolute URL (has a scheme)?
-    if let Some(colon) = loc.find(':') {
-        let scheme = &loc[..colon];
-        if !scheme.is_empty()
-            && scheme.chars().next().unwrap().is_ascii_alphabetic()
-            && scheme
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-            // A colon in the first path segment of a relative reference
-            // would be a scheme to the URL parser too.
-            && !loc[..colon].contains(['/', '?', '#'])
-        {
-            return parse_url(&loc);
-        }
-    }
-    if loc.starts_with("//") || loc.starts_with("\\\\") {
-        return parse_url(&format!("{}:{}", base.scheme, loc));
-    }
-    let mut out = base.clone();
-    if let Some(q) = loc.strip_prefix('?') {
-        out.query = Some(q.split('#').next().unwrap_or("").to_string());
-        return Some(out);
-    }
-    if loc.starts_with('#') {
-        return Some(out);
-    }
-    let (loc_path, query) = match loc.split_once('?') {
-        Some((p, q)) => (p, Some(q.split('#').next().unwrap_or("").to_string())),
-        None => (loc.split('#').next().unwrap_or(""), None),
-    };
-    let merged = if loc_path.starts_with('/') || loc_path.starts_with('\\') {
-        loc_path.replace('\\', "/")
-    } else {
-        let dir = &base.path[..base.path.rfind('/').map(|i| i + 1).unwrap_or(1)];
-        format!("{dir}{}", loc_path.replace('\\', "/"))
-    };
-    let (path, _) = split_target(&merged);
-    out.path = encode_path_spaces(&path);
-    out.query = query;
-    Some(out)
-}
-
 // ---------- feed fetch ----------
-
-fn tls_config() -> Arc<rustls::ClientConfig> {
-    static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
-    CONFIG
-        .get_or_init(|| {
-            let roots = rustls::RootCertStore {
-                roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-            };
-            // builder() picks the crate-feature crypto provider (ring, per
-            // the settled lockfile); deprecated only in favor of naming it.
-            #[allow(deprecated)]
-            let mut config = rustls::ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth();
-            config.alpn_protocols = vec![b"http/1.1".to_vec()];
-            Arc::new(config)
-        })
-        .clone()
-}
-
-fn base64(data: &[u8]) -> String {
-    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    for chunk in data.chunks(3) {
-        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
-        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
-        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
-        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
-        out.push(if chunk.len() > 1 {
-            ALPHABET[(n >> 6) as usize & 63] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            ALPHABET[n as usize & 63] as char
-        } else {
-            '='
-        });
-    }
-    out
-}
-
-struct FeedResponse {
-    status: u16,
-    headers: HashMap<String, String>,
-    body: Vec<u8>,
-}
 
 const ERR_REACH: &str = "Couldn't reach the calendar feed — check the URL and your connection.";
 const ERR_TIMEOUT: &str = "The calendar feed took too long to respond (15s timeout).";
 const ERR_TOO_LARGE: &str = "The calendar feed is too large (over 5 MB).";
-
-/// One HTTP(S) GET. Errors are the user-facing TS strings; the URL itself
-/// is never included.
-fn http_get(url: &Url, deadline: Instant) -> Result<FeedResponse, String> {
-    let remaining = || {
-        deadline
-            .checked_duration_since(Instant::now())
-            .filter(|d| !d.is_zero())
-    };
-    let io_err = |_: std::io::Error| {
-        if Instant::now() >= deadline {
-            ERR_TIMEOUT.to_string()
-        } else {
-            ERR_REACH.to_string()
-        }
-    };
-    let host_for_dns = url
-        .host
-        .strip_prefix('[')
-        .and_then(|h| h.strip_suffix(']'))
-        .unwrap_or(&url.host);
-    let addrs: Vec<_> = (host_for_dns, url.effective_port())
-        .to_socket_addrs()
-        .map_err(|_| ERR_REACH.to_string())?
-        .collect();
-    if addrs.is_empty() {
-        return Err(ERR_REACH.to_string());
-    }
-    let mut stream: Option<TcpStream> = None;
-    let mut last_err: Option<std::io::Error> = None;
-    for addr in &addrs {
-        let timeout = remaining().ok_or_else(|| ERR_TIMEOUT.to_string())?;
-        match TcpStream::connect_timeout(addr, timeout) {
-            Ok(s) => {
-                stream = Some(s);
-                break;
-            }
-            Err(e) => last_err = Some(e),
-        }
-    }
-    let tcp = match stream {
-        Some(s) => s,
-        None => return Err(io_err(last_err.unwrap())),
-    };
-    let timeout = remaining().ok_or_else(|| ERR_TIMEOUT.to_string())?;
-    tcp.set_read_timeout(Some(timeout)).map_err(io_err)?;
-    tcp.set_write_timeout(Some(timeout)).map_err(io_err)?;
-    tcp.set_nodelay(true).ok();
-
-    let mut boxed: Box<dyn ReadWrite> = if url.scheme == "https" {
-        let server_name = rustls::pki_types::ServerName::try_from(host_for_dns.to_string())
-            .map_err(|_| ERR_REACH.to_string())?;
-        let conn = rustls::ClientConnection::new(tls_config(), server_name)
-            .map_err(|_| ERR_REACH.to_string())?;
-        Box::new(rustls::StreamOwned::new(conn, tcp))
-    } else {
-        Box::new(tcp)
-    };
-
-    let mut req = format!(
-        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: relay-calendar/1.0\r\nAccept: text/calendar\r\nConnection: close\r\n",
-        url.request_target(),
-        url.host_header()
-    );
-    if let Some(userinfo) = &url.userinfo {
-        // fetch() in Bun turns URL credentials into a Basic header.
-        let decoded = crate::http::percent_decode(userinfo);
-        req.push_str(&format!("Authorization: Basic {}\r\n", base64(decoded.as_bytes())));
-    }
-    req.push_str("\r\n");
-    boxed.write_all(req.as_bytes()).map_err(io_err)?;
-    boxed.flush().map_err(io_err)?;
-
-    let mut reader = BufReader::new(boxed);
-    // Status line + headers, capped.
-    let mut header_bytes = 0usize;
-    let mut read_line = |reader: &mut BufReader<Box<dyn ReadWrite>>| -> Result<String, String> {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line).map_err(io_err)?;
-        header_bytes += n;
-        if header_bytes > 64 * 1024 {
-            return Err(ERR_REACH.to_string());
-        }
-        Ok(line.trim_end_matches(['\r', '\n']).to_string())
-    };
-    let status_line = read_line(&mut reader)?;
-    let status: u16 = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse().ok())
-        .filter(|_| status_line.starts_with("HTTP/"))
-        .ok_or_else(|| ERR_REACH.to_string())?;
-    let mut headers: HashMap<String, String> = HashMap::new();
-    loop {
-        let line = read_line(&mut reader)?;
-        if line.is_empty() {
-            break;
-        }
-        if let Some((name, value)) = line.split_once(':') {
-            headers
-                .entry(name.trim().to_ascii_lowercase())
-                .or_insert_with(|| value.trim().to_string());
-        }
-    }
-    // Redirects and errors don't need the body (TS reads it only on ok).
-    if !(200..300).contains(&status) {
-        return Ok(FeedResponse { status, headers, body: Vec::new() });
-    }
-    let body = read_body(&mut reader, &headers, deadline, &io_err)?;
-    Ok(FeedResponse { status, headers, body })
-}
-
-trait ReadWrite: Read + Write {}
-impl ReadWrite for TcpStream {}
-impl ReadWrite for rustls::StreamOwned<rustls::ClientConnection, TcpStream> {}
-
-fn read_body(
-    reader: &mut BufReader<Box<dyn ReadWrite>>,
-    headers: &HashMap<String, String>,
-    deadline: Instant,
-    io_err: &dyn Fn(std::io::Error) -> String,
-) -> Result<Vec<u8>, String> {
-    let mut body: Vec<u8> = Vec::new();
-    let push_capped = |body: &mut Vec<u8>, chunk: &[u8]| -> Result<(), String> {
-        if body.len() + chunk.len() > FEED_MAX_BYTES {
-            return Err(ERR_TOO_LARGE.to_string());
-        }
-        body.extend_from_slice(chunk);
-        Ok(())
-    };
-    let chunked = headers
-        .get("transfer-encoding")
-        .map(|v| v.to_ascii_lowercase().contains("chunked"))
-        .unwrap_or(false);
-    if chunked {
-        loop {
-            if Instant::now() >= deadline {
-                return Err(ERR_TIMEOUT.to_string());
-            }
-            let mut line = String::new();
-            reader.read_line(&mut line).map_err(io_err)?;
-            let size_str = line.trim().split(';').next().unwrap_or("");
-            let size = usize::from_str_radix(size_str, 16)
-                .map_err(|_| ERR_REACH.to_string())?;
-            if size == 0 {
-                // Trailer headers until the blank line.
-                loop {
-                    let mut trailer = String::new();
-                    let n = reader.read_line(&mut trailer).map_err(io_err)?;
-                    if n == 0 || trailer.trim().is_empty() {
-                        break;
-                    }
-                }
-                break;
-            }
-            let mut remaining = size;
-            let mut buf = [0u8; 8192];
-            while remaining > 0 {
-                let want = remaining.min(buf.len());
-                let n = reader.read(&mut buf[..want]).map_err(io_err)?;
-                if n == 0 {
-                    return Err(ERR_REACH.to_string());
-                }
-                push_capped(&mut body, &buf[..n])?;
-                remaining -= n;
-            }
-            // Chunk-terminating CRLF.
-            let mut crlf = [0u8; 2];
-            reader.read_exact(&mut crlf).map_err(io_err)?;
-        }
-        return Ok(body);
-    }
-    if let Some(len) = headers
-        .get("content-length")
-        .and_then(|v| v.trim().parse::<usize>().ok())
-    {
-        let mut remaining = len;
-        let mut buf = [0u8; 8192];
-        while remaining > 0 {
-            if Instant::now() >= deadline {
-                return Err(ERR_TIMEOUT.to_string());
-            }
-            let want = remaining.min(buf.len());
-            let n = reader.read(&mut buf[..want]).map_err(io_err)?;
-            if n == 0 {
-                break;
-            }
-            push_capped(&mut body, &buf[..n])?;
-            remaining -= n;
-        }
-        return Ok(body);
-    }
-    // Read to close.
-    let mut buf = [0u8; 8192];
-    loop {
-        if Instant::now() >= deadline {
-            return Err(ERR_TIMEOUT.to_string());
-        }
-        let n = reader.read(&mut buf).map_err(io_err)?;
-        if n == 0 {
-            break;
-        }
-        push_capped(&mut body, &buf[..n])?;
-    }
-    Ok(body)
-}
 
 /// Fetch an iCal feed URL. Follows up to 5 same-scheme redirects, times out
 /// after FEED_TIMEOUT_MS, and refuses bodies over FEED_MAX_BYTES.
@@ -536,16 +81,30 @@ fn fetch_ical_feed_with_timeout(url_str: &str, timeout_ms: u64) -> Result<String
         return Err("Calendar feed URLs must start with http(s).".to_string());
     }
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let req = Request::get()
+        .header("User-Agent", "relay-calendar/1.0")
+        .header("Accept", "text/calendar");
     let mut current = first.clone();
     for _hop in 0..6 {
-        let res = http_get(&current, deadline)?;
+        // Only 2xx bodies are read (the TS reads res.text() only on ok),
+        // so an error page's size never trips the feed cap.
+        let res = fetch_once(
+            &current,
+            &req,
+            deadline,
+            Some(FEED_MAX_BYTES),
+            BodyMode::SuccessOnly,
+        )
+        .map_err(|e| match e.kind {
+            FetchErrorKind::Timeout => ERR_TIMEOUT.to_string(),
+            FetchErrorKind::TooLarge => ERR_TOO_LARGE.to_string(),
+            _ => ERR_REACH.to_string(),
+        })?;
         if (300..400).contains(&res.status) {
             let loc = res
-                .headers
-                .get("location")
+                .header("location")
                 .ok_or_else(|| "The calendar feed redirected without a destination.".to_string())?;
-            let next = resolve_url(&current, loc)
-                .ok_or_else(|| ERR_REACH.to_string())?;
+            let next = resolve_url(&current, &loc).ok_or_else(|| ERR_REACH.to_string())?;
             if next.scheme != first.scheme {
                 return Err(
                     "The calendar feed redirected to a different scheme — refusing to follow."
@@ -735,6 +294,7 @@ pub fn preview_from_feed_text(db: &Db, text: &str) -> Result<Vec<CalPreviewEvent
 mod tests {
     use super::*;
     use crate::db::NewContact;
+    use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
 
     fn contact(db: &Db, name: &str, email: &str) -> Contact {
@@ -894,27 +454,4 @@ mod tests {
         assert!(err.contains("Couldn't reach"), "{err}");
     }
 
-    #[test]
-    fn url_parse_and_resolve() {
-        let u = parse_url("HTTPS://Example.COM:443/cal/feed.ics?x=1#frag").unwrap();
-        assert_eq!(u.scheme, "https");
-        assert_eq!(u.host, "example.com");
-        assert_eq!(u.port, None); // default port dropped
-        assert_eq!(u.path, "/cal/feed.ics");
-        assert_eq!(u.query.as_deref(), Some("x=1"));
-        assert!(parse_url("https://").is_none());
-        assert!(parse_url("example.com/feed").is_none());
-        assert!(parse_url("http://example.com:99999/").is_none());
-
-        let base = parse_url("http://example.com/a/b/feed.ics?old=1").unwrap();
-        let r = resolve_url(&base, "other.ics").unwrap();
-        assert_eq!(r.path, "/a/b/other.ics");
-        let r = resolve_url(&base, "../up.ics").unwrap();
-        assert_eq!(r.path, "/a/up.ics");
-        let r = resolve_url(&base, "//cdn.example.com/x.ics").unwrap();
-        assert_eq!(r.host, "cdn.example.com");
-        let r = resolve_url(&base, "?new=2").unwrap();
-        assert_eq!(r.path, "/a/b/feed.ics");
-        assert_eq!(r.query.as_deref(), Some("new=2"));
-    }
 }

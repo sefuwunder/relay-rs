@@ -355,7 +355,7 @@ fn base36(mut n: u64) -> String {
     out.iter().rev().collect()
 }
 
-fn rand_base36(len: usize) -> String {
+pub(crate) fn rand_base36(len: usize) -> String {
     const DIGITS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
     let mut bytes = vec![0u8; len];
     let filled = std::fs::File::open("/dev/urandom")

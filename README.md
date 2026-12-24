@@ -69,7 +69,13 @@ verbatim):
   parsing. Charset decoding covers UTF-8/16 and the common
   single-byte encodings; an unsupported label (shift_jis, gbk) takes
   the TS unknown-label fallback
-- [ ] 8. `matrix.rs` + `google.rs`
+- [x] 8. `matrix.rs` + `google.rs` — Matrix send / /sync long-poll
+  (own-echo skip, abort-returns-empty) / validate / joined rooms;
+  Google OAuth URL + code exchange/refresh, People API account email
+  and paginated contacts (primary-field picks, localeCompare sort).
+  Both sit on a shared hand-rolled `fetch.rs` client (redirects per
+  the fetch spec, Authorization stripped cross-origin) extracted from
+  calfeed, which keeps its stricter same-scheme policy
 - [ ] 9. Server routes I (contacts, conversations, messages, groups)
 - [ ] 10. Server routes II (files, appointments/diary, calendar sync)
 - [ ] 11. Server routes III (commitments/settings APIs, poll loops)
