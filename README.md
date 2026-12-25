@@ -84,17 +84,24 @@ verbatim):
   failed-message recording + retry, read/seed-email. Sending helpers
   (`sendConversationMessage`, agent chat) ported with them; JSON key
   order differs from Bun's (serde_json sorts), field sets do not
-- [ ] 10. Server routes II (files, appointments/diary, calendar sync)
+- [x] 10. Server routes II — appointments/diary (personal entries,
+  invite accept/decline/cancel, remove-pending, RSVP with a real
+  METHOD:REPLY .ics emailed to the organizer), calendar-feed
+  sync (preview only, `lastSyncAt` persisted) + import (uid::start
+  dedupe, per-item imported/skipped results), shared-files list +
+  filename search, attachment download (inline disposition, private
+  cache). The 24h stale-invite sweep lives in `db.rs`; its poll-loop
+  caller lands with unit 11
 - [ ] 11. Server routes III (commitments/settings APIs, poll loops)
 - [ ] 12. `ninep.rs` + `ninep-server.rs` (read-only 9P, port 9006)
 - [ ] 13. Parity pass (TS test checks ported, stubbed backends)
 - [ ] 14. Hardening + cutover doc
 
 Until the port completes, the Bun app remains the one to run; relay-rs
-answers `/api/status` plus the contacts/conversations/messages API
-against the real DB (which it opens and migrates at boot) and serves
-the frontend shell. Settings, calendar, commitments, files, and the
-poll loops are still to come (units 10–11).
+answers `/api/status` plus the contacts/conversations/messages,
+appointments/calendar, and files API against the real DB (which it
+opens and migrates at boot) and serves the frontend shell. Settings,
+commitments, and the poll loops are still to come (unit 11).
 
 ## Tests
 

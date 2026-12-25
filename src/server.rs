@@ -1,5 +1,7 @@
-//! Server routes I (unit 9): contacts, Greenroom staged contacts,
-//! conversations/groups, messages (send/retry/read/seed-email), and the
+//! Server routes I+II (units 9–10): contacts, Greenroom staged contacts,
+//! conversations/groups, messages (send/retry/read/seed-email),
+//! appointments/diary, calendar-feed sync/import, invite
+//! status/remove/RSVP, shared files + attachment download, and the
 //! sending helpers they share — port of the corresponding sections of
 //! `src/server.ts`, behavior-verbatim (error strings, status codes, JSON
 //! fields, caps). Later units add the remaining routes in TS order.
@@ -22,6 +24,7 @@
 //!   error string), as the TS carries Bun's.
 
 use crate::app::AppState;
+use crate::calfeed::{fetch_ical_feed, preview_from_feed_text};
 use crate::commitments::track_message;
 use crate::config::Settings;
 use crate::db::{
@@ -29,7 +32,7 @@ use crate::db::{
     NewAppointment, NewContact, NewMessage, NewStagedContact, StagedContact, MAX_PEOPLE,
     MAX_STAGED,
 };
-use crate::fetch::{fetch, js_number, js_string, js_string_or_empty, FetchErrorKind};
+use crate::fetch::{fetch, js_number, js_string, js_string_or_empty, js_truthy, FetchErrorKind};
 use crate::http::{Request, Response};
 use crate::ical::{build_ics, new_event_uid, BuildIcsOpts};
 use crate::imap::{latest_email_with, latest_gv_forward, ImapConfig, ImapError};
@@ -2256,6 +2259,467 @@ fn conversation_seed_email(state: &AppState, conv_id: &str) -> ApiResult<Respons
     }
 }
 
+// ---------- appointments / diary / calendar routes (unit 10) ----------
+
+/// Shared 404 gate for the appointment sub-routes: conversation must
+/// exist, the appointment must belong to it and not be 'removed'.
+fn appointment_gate(
+    state: &AppState,
+    conv_id: &str,
+    appt_id: &str,
+) -> ApiResult<Option<crate::db::Appointment>> {
+    let db = db(state)?;
+    if db.get_conversation(conv_id)?.is_none() {
+        return Ok(None);
+    }
+    match db.get_appointment(appt_id)? {
+        Some(a) if a.conversation_id == conv_id && a.status != "removed" => Ok(Some(a)),
+        _ => Ok(None),
+    }
+}
+
+fn appt_value(a: &Option<crate::db::Appointment>) -> Value {
+    a.as_ref()
+        .map(|x| serde_json::to_value(x).unwrap_or(Value::Null))
+        .unwrap_or(Value::Null)
+}
+
+fn appointments_get(state: &AppState, conv_id: &str) -> ApiResult<Response> {
+    let db = db(state)?;
+    if db.get_conversation(conv_id)?.is_none() {
+        return Ok(err_resp(404, "not found"));
+    }
+    Ok(json_resp(
+        200,
+        json!({ "appointments": db.list_appointments(conv_id)? }),
+    ))
+}
+
+fn appointments_post(state: &AppState, req: &Request, conv_id: &str) -> ApiResult<Response> {
+    let db = db(state)?;
+    if db.get_conversation(conv_id)?.is_none() {
+        return Ok(err_resp(404, "not found"));
+    }
+    // Personal diary entry (no email invitation): same appointments
+    // store the diary side panel reads. (The TS try/catch around
+    // readBody is dead — readBody itself never throws.)
+    let b = read_body(req);
+    let title = js_trim(&str_or_empty(&b, "title")).to_string();
+    let starts_raw = str_or_empty(&b, "starts_at");
+    let ends_raw = str_or_empty(&b, "ends_at");
+    let starts_ms = crate::tz::parse_iso_millis(&starts_raw);
+    let ends_ms = crate::tz::parse_iso_millis(&ends_raw);
+    if title.is_empty() {
+        return Ok(err_resp(400, "Give the entry a title."));
+    }
+    let (Some(starts_ms), Some(ends_ms)) = (starts_ms, ends_ms) else {
+        return Ok(err_resp(400, "Pick a start and end time."));
+    };
+    if starts_raw.is_empty() || ends_raw.is_empty() {
+        return Ok(err_resp(400, "Pick a start and end time."));
+    }
+    if ends_ms <= starts_ms {
+        return Ok(err_resp(
+            400,
+            "The end time has to be after the start time.",
+        ));
+    }
+    let appt = db.insert_appointment(NewAppointment {
+        conversation_id: conv_id.to_string(),
+        message_id: Some(str_or_empty(&b, "message_id")),
+        title,
+        starts_at: crate::db::iso_from_millis(starts_ms),
+        ends_at: crate::db::iso_from_millis(ends_ms),
+        location: Some(str_or_empty(&b, "location")),
+        description: Some(str_or_empty(&b, "description")),
+        status: Some("planned".to_string()),
+        ..Default::default()
+    })?;
+    Ok(json_resp(
+        201,
+        json!({ "appointment": serde_json::to_value(&appt).unwrap_or(Value::Null) }),
+    ))
+}
+
+fn calendar_sync(state: &AppState) -> ApiResult<Response> {
+    // Manual sync only: fetch the feed, parse it server-side, and return
+    // a preview. Nothing is written until POST /api/calendar/import.
+    let db = db(state)?;
+    let feed_url = js_string_or_empty(settings(state).get("calendar", "feedUrl"));
+    if feed_url.is_empty() {
+        return Ok(err_resp(
+            400,
+            "Set your calendar feed URL in Settings first.",
+        ));
+    }
+    let text = match fetch_ical_feed(&feed_url) {
+        Ok(t) => t,
+        Err(e) => {
+            return Ok(err_resp(
+                502,
+                if e.is_empty() {
+                    "Couldn't fetch the calendar feed."
+                } else {
+                    &e
+                },
+            ))
+        }
+    };
+    let events = match preview_from_feed_text(db, &text) {
+        Ok(ev) => ev,
+        Err(e) => {
+            return Ok(err_resp(
+                400,
+                if e.is_empty() {
+                    "Couldn't parse the calendar feed."
+                } else {
+                    &e
+                },
+            ))
+        }
+    };
+    let fetched_at = crate::db::now_iso();
+    {
+        let mut s = state.settings.write().expect("settings lock");
+        s.set("calendar", "lastSyncAt", json!(fetched_at));
+        s.save(&state.config_path())?;
+    }
+    Ok(json_resp(
+        200,
+        json!({ "events": events, "fetched_at": fetched_at }),
+    ))
+}
+
+fn calendar_import(state: &AppState, req: &Request) -> ApiResult<Response> {
+    // Confirm step of the calendar sync: write the checked preview rows
+    // as diary entries. Dedupe by uid::start so re-syncs never duplicate.
+    let db = db(state)?;
+    let b = read_body(req);
+    let items: Vec<Value> = match field(&b, "items") {
+        Some(Value::Array(items)) => items.clone(),
+        _ => Vec::new(),
+    };
+    if items.is_empty() {
+        return Ok(err_resp(400, "Nothing selected to import."));
+    }
+    let mut results: Vec<Value> = Vec::new();
+    let (mut imported, mut skipped) = (0i64, 0i64);
+    for it in &items {
+        let key = str_or_empty(it, "key");
+        let summary = js_trim(&str_or_empty(it, "summary")).to_string();
+        let start = str_or_empty(it, "start");
+        let end = str_or_empty(it, "end");
+        let conv_id = str_or_empty(it, "conversation_id");
+        let starts_ms = crate::tz::parse_iso_millis(&start);
+        let ends_ms = crate::tz::parse_iso_millis(&end);
+        let conv = if conv_id.is_empty() {
+            None
+        } else {
+            db.get_conversation(&conv_id)?
+        };
+        let mut skip = |results: &mut Vec<Value>, status: &str, reason: &str| {
+            skipped += 1;
+            results.push(json!({ "key": key, "status": status, "reason": reason }));
+        };
+        if js_truthy(field(it, "cancelled")) {
+            skip(&mut results, "cancelled", "Event was cancelled.");
+            continue;
+        }
+        let (Some(starts_ms), Some(ends_ms)) = (starts_ms, ends_ms) else {
+            skip(&mut results, "invalid", "Missing or invalid event details.");
+            continue;
+        };
+        if key.is_empty()
+            || summary.is_empty()
+            || start.is_empty()
+            || end.is_empty()
+            || ends_ms <= starts_ms
+        {
+            skip(&mut results, "invalid", "Missing or invalid event details.");
+            continue;
+        }
+        let Some(conv) = conv else {
+            skip(
+                &mut results,
+                "no_conversation",
+                "No conversation for the matched contact.",
+            );
+            continue;
+        };
+        if db.get_appointment_by_uid(&key)?.is_some() {
+            skip(&mut results, "already_imported", "Already imported.");
+            continue;
+        }
+        db.insert_appointment(NewAppointment {
+            conversation_id: conv.id.clone(),
+            uid: Some(key.clone()),
+            title: js_slice(&summary, 200),
+            starts_at: crate::db::iso_from_millis(starts_ms),
+            ends_at: crate::db::iso_from_millis(ends_ms),
+            location: Some(js_slice(&str_or_empty(it, "location"), 300)),
+            description: Some(js_slice(&str_or_empty(it, "description"), 2000)),
+            organizer: Some(js_slice(&str_or_empty(it, "organizer"), 200)),
+            status: Some("planned".to_string()),
+            ..Default::default()
+        })?;
+        imported += 1;
+        results.push(json!({
+            "key": key,
+            "status": "imported",
+            "conversation_id": conv.id,
+            "conversation_name": conv.name,
+        }));
+    }
+    Ok(json_resp(
+        200,
+        json!({ "results": results, "imported": imported, "skipped": skipped }),
+    ))
+}
+
+fn appointment_status(
+    state: &AppState,
+    req: &Request,
+    conv_id: &str,
+    appt_id: &str,
+) -> ApiResult<Response> {
+    let db = db(state)?;
+    if appointment_gate(state, conv_id, appt_id)?.is_none() {
+        return Ok(err_resp(404, "not found"));
+    }
+    let b = read_body(req);
+    let status = str_or_empty(&b, "status");
+    if !["accepted", "declined", "cancelled"].contains(&status.as_str()) {
+        return Ok(err_resp(400, "Pick accepted, declined, or cancelled."));
+    }
+    let updated = db.set_appointment_status(appt_id, &status)?;
+    Ok(json_resp(
+        200,
+        json!({ "appointment": appt_value(&updated) }),
+    ))
+}
+
+fn appointment_delete(state: &AppState, conv_id: &str, appt_id: &str) -> ApiResult<Response> {
+    // Remove an unresponded invitation. Answered invites are history —
+    // the route 404s on anything that isn't pending.
+    let db = db(state)?;
+    let Some(appt) = appointment_gate(state, conv_id, appt_id)? else {
+        return Ok(err_resp(404, "not found"));
+    };
+    if appt.status != "sent" && appt.status != "received" {
+        return Ok(err_resp(404, "not found"));
+    }
+    let removed = db.remove_appointment(appt_id)?;
+    Ok(json_resp(
+        200,
+        json!({ "appointment": appt_value(&removed), "removed": true }),
+    ))
+}
+
+fn appointment_rsvp(
+    state: &AppState,
+    req: &Request,
+    conv_id: &str,
+    appt_id: &str,
+) -> ApiResult<Response> {
+    // RSVP to an invitation: updates the diary and, when the invitation
+    // names an organizer, emails them a real METHOD:REPLY .ics.
+    let db = db(state)?;
+    let settings = settings(state);
+    let Some(appt) = appointment_gate(state, conv_id, appt_id)? else {
+        return Ok(err_resp(404, "not found"));
+    };
+    let b = read_body(req);
+    let response = str_or_empty(&b, "response");
+    if !["accepted", "declined"].contains(&response.as_str()) {
+        return Ok(err_resp(400, "Pick accepted or declined."));
+    }
+    let updated = db.set_appointment_status(appt_id, &response)?;
+    let organizer = js_trim(&appt.organizer).to_string();
+    let self_addr = js_trim(settings.string("smtp", "from")).to_lowercase();
+    // Nobody to reply to (or we'd be replying to ourselves): local
+    // diary update only.
+    if organizer.is_empty() || organizer.to_lowercase() == self_addr {
+        return Ok(json_resp(
+            200,
+            json!({ "appointment": appt_value(&updated), "message": Value::Null, "rsvp": false }),
+        ));
+    }
+    let partstat = if response == "accepted" {
+        "ACCEPTED"
+    } else {
+        "DECLINED"
+    };
+    let verb = if response == "accepted" {
+        "Accepted"
+    } else {
+        "Declined"
+    };
+    let starts_ms = crate::tz::parse_iso_millis(&appt.starts_at).unwrap_or(0);
+    let ends_ms = crate::tz::parse_iso_millis(&appt.ends_at).unwrap_or(0);
+    let ics = build_ics(&BuildIcsOpts {
+        uid: if appt.uid.is_empty() {
+            new_event_uid()
+        } else {
+            appt.uid.clone()
+        },
+        summary: appt.title.clone(),
+        starts_at: starts_ms,
+        ends_at: ends_ms,
+        location: if appt.location.is_empty() {
+            None
+        } else {
+            Some(appt.location.clone())
+        },
+        organizer: Some(organizer.clone()),
+        attendees: vec![(
+            settings.string("smtp", "from").to_string(),
+            Some(partstat.to_string()),
+        )],
+        method: Some("REPLY".to_string()),
+        ..Default::default()
+    });
+    let mid = new_message_id();
+    let text = format!("{verb}: {}", appt.title);
+    let sent = send_mail(
+        &SmtpConfig::from_settings(&settings),
+        &SendMailOpts {
+            to: vec![organizer],
+            subject: text.clone(),
+            text: text.clone(),
+            in_reply_to: None,
+            message_id: Some(mid.clone()),
+            attachments: vec![MailAttachment {
+                filename: "reply.ics".to_string(),
+                mime: "text/calendar".to_string(),
+                data: ics.into_bytes(),
+            }],
+        },
+    );
+    if let Err(e) = sent {
+        // The diary still records the user's decision; the reply just
+        // didn't go out.
+        return Ok(json_resp(
+            200,
+            json!({
+                "appointment": appt_value(&updated),
+                "message": Value::Null,
+                "rsvp": false,
+                "rsvp_error": e.message,
+            }),
+        ));
+    }
+    let msg = insert_tracked(
+        db,
+        NewMessage {
+            conversation_id: conv_id.to_string(),
+            channel: "email".to_string(),
+            direction: "out".to_string(),
+            body: text.clone(),
+            subject: text,
+            external_id: String::new(),
+            message_id: Some(mid),
+            status: "sent".to_string(),
+            ..Default::default()
+        },
+    )?;
+    let v = with_attachments(db, std::slice::from_ref(&msg))?;
+    Ok(json_resp(
+        200,
+        json!({
+            "appointment": appt_value(&updated),
+            "message": v.as_array().and_then(|a| a.first().cloned()).unwrap_or(Value::Null),
+            "rsvp": true,
+        }),
+    ))
+}
+
+// ---------- shared files / attachment download (unit 10) ----------
+
+fn conversation_files(state: &AppState, req: &Request, conv_id: &str) -> ApiResult<Response> {
+    let db = db(state)?;
+    if db.get_conversation(conv_id)?.is_none() {
+        return Ok(err_resp(404, "not found"));
+    }
+    // Math.min(Number(limit || 30), 100); non-integer/NaN binds as a
+    // SQLite datatype mismatch in Bun (500), same as messages_get.
+    let raw = req.query_param("limit").unwrap_or_default();
+    let n = if raw.is_empty() {
+        30.0
+    } else {
+        js_number(&Value::String(raw))
+    };
+    let limit = if n.is_nan() { n } else { n.min(100.0) };
+    if !limit.is_finite() || limit.fract() != 0.0 {
+        return plain("datatype mismatch");
+    }
+    let limit = limit as i64;
+    let q = js_slice(js_trim(&req.query_param("q").unwrap_or_default()), 80);
+    if !q.is_empty() {
+        // Math.max(1, Math.min(365, Number(days) || 90)) — echoed
+        // unfloored; the db search floors it (db.ts daysInt).
+        let days_num = req
+            .query_param("days")
+            .map(|d| js_number(&Value::String(d)))
+            .unwrap_or(0.0);
+        let days_raw = if days_num == 0.0 || days_num.is_nan() {
+            90.0
+        } else {
+            days_num
+        };
+        let days = days_raw.clamp(1.0, 365.0);
+        let files = db.search_conversation_attachments(conv_id, &q, days.floor() as i64, limit)?;
+        // JS prints integral numbers bare (90, not 90.0).
+        let days_v = if days.fract() == 0.0 {
+            json!(days as i64)
+        } else {
+            json!(days)
+        };
+        return Ok(json_resp(
+            200,
+            json!({ "files": files, "q": q, "days": days_v }),
+        ));
+    }
+    Ok(json_resp(
+        200,
+        json!({ "files": db.list_conversation_attachments(conv_id, limit)? }),
+    ))
+}
+
+fn attachment_download(state: &AppState, att_id: &str) -> ApiResult<Response> {
+    // The id comes from the DB row, so there is no path traversal:
+    // bytes are read from <data>/attachments/<id>.
+    let db = db(state)?;
+    let Some(att) = db.get_attachment(att_id)? else {
+        return Ok(err_resp(404, "not found"));
+    };
+    let bytes = match fs::read(attachment_path(state, &att.id)) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(err_resp(404, "file missing"))
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let safe_name: String = att
+        .filename
+        .chars()
+        .filter(|c| !matches!(c, '\r' | '\n' | '"'))
+        .collect();
+    let mime = if att.mime.is_empty() {
+        "application/octet-stream"
+    } else {
+        &att.mime
+    };
+    // Content-Length is the body's own length (write_response); the TS
+    // sets it from att.size, identical unless the file was truncated
+    // out from under the row.
+    Ok(Response::new(200, mime, bytes)
+        .header(
+            "Content-Disposition",
+            &format!("inline; filename=\"{safe_name}\""),
+        )
+        .header("Cache-Control", "private, max-age=86400"))
+}
+
 // ---------- dispatch ----------
 
 /// Routes I dispatch, in TS order. `None` = no route matched; the
@@ -2406,6 +2870,85 @@ fn route(state: &AppState, req: &Request) -> ApiResult<Option<Response>> {
         if let Some(raw_id) = cap(3) {
             let id = decode_uri_component(raw_id)?;
             return conversation_seed_email(state, &id).map(Some);
+        }
+    }
+
+    // ----- appointments / diary -----
+    if seg.len() == 5 && seg[1] == "api" && seg[2] == "conversations" && seg[4] == "appointments" {
+        if let Some(raw_id) = cap(3) {
+            let id = decode_uri_component(raw_id)?;
+            match method {
+                "GET" => return appointments_get(state, &id).map(Some),
+                "POST" => return appointments_post(state, req, &id).map(Some),
+                _ => {}
+            }
+        }
+    }
+
+    // ----- calendar feed (iCal secret address) sync -----
+    if path == "/api/calendar/sync" && method == "POST" {
+        return calendar_sync(state).map(Some);
+    }
+    if path == "/api/calendar/import" && method == "POST" {
+        return calendar_import(state, req).map(Some);
+    }
+
+    // Accept / decline / cancel, remove, RSVP an appointment.
+    if seg.len() == 7
+        && seg[1] == "api"
+        && seg[2] == "conversations"
+        && seg[4] == "appointments"
+        && seg[6] == "status"
+        && method == "POST"
+    {
+        if let (Some(raw_id), Some(raw_aid)) = (cap(3), cap(5)) {
+            let id = decode_uri_component(raw_id)?;
+            let aid = decode_uri_component(raw_aid)?;
+            return appointment_status(state, req, &id, &aid).map(Some);
+        }
+    }
+    if seg.len() == 6
+        && seg[1] == "api"
+        && seg[2] == "conversations"
+        && seg[4] == "appointments"
+        && method == "DELETE"
+    {
+        if let (Some(raw_id), Some(raw_aid)) = (cap(3), cap(5)) {
+            let id = decode_uri_component(raw_id)?;
+            let aid = decode_uri_component(raw_aid)?;
+            return appointment_delete(state, &id, &aid).map(Some);
+        }
+    }
+    if seg.len() == 7
+        && seg[1] == "api"
+        && seg[2] == "conversations"
+        && seg[4] == "appointments"
+        && seg[6] == "rsvp"
+        && method == "POST"
+    {
+        if let (Some(raw_id), Some(raw_aid)) = (cap(3), cap(5)) {
+            let id = decode_uri_component(raw_id)?;
+            let aid = decode_uri_component(raw_aid)?;
+            return appointment_rsvp(state, req, &id, &aid).map(Some);
+        }
+    }
+
+    // ----- shared files -----
+    if seg.len() == 5
+        && seg[1] == "api"
+        && seg[2] == "conversations"
+        && seg[4] == "files"
+        && method == "GET"
+    {
+        if let Some(raw_id) = cap(3) {
+            let id = decode_uri_component(raw_id)?;
+            return conversation_files(state, req, &id).map(Some);
+        }
+    }
+    if seg.len() == 4 && seg[1] == "api" && seg[2] == "attachments" && method == "GET" {
+        if let Some(raw_id) = cap(3) {
+            let id = decode_uri_component(raw_id)?;
+            return attachment_download(state, &id).map(Some);
         }
     }
 
@@ -3362,6 +3905,537 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("Files can only be sent by email"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn conv_of(state: &AppState, name: &str, email: &str) -> String {
+        add_contact(state, name, json!({ "email": email }));
+        let (_, v) = call(state, "GET", "/api/contacts", None);
+        v["contacts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == name)
+            .unwrap()["conversation_id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    fn insert_appt(
+        state: &AppState,
+        conv: &str,
+        title: &str,
+        status: &str,
+        organizer: &str,
+    ) -> String {
+        state
+            .db
+            .as_ref()
+            .unwrap()
+            .insert_appointment(NewAppointment {
+                conversation_id: conv.to_string(),
+                uid: Some(format!("uid-{title}@relay")),
+                title: title.to_string(),
+                starts_at: "2027-01-02T17:00:00.000Z".to_string(),
+                ends_at: "2027-01-02T18:00:00.000Z".to_string(),
+                organizer: Some(organizer.to_string()),
+                status: Some(status.to_string()),
+                ..Default::default()
+            })
+            .unwrap()
+            .id
+    }
+
+    #[test]
+    fn appointments_diary_status_and_remove() {
+        let (root, state) = fixture("appts");
+        let conv = conv_of(&state, "Ada", "ada@example.com");
+        let other = conv_of(&state, "Bo", "bo@example.com");
+
+        let (st, _) = call(&state, "GET", "/api/conversations/ghost/appointments", None);
+        assert_eq!(st, 404);
+        let (st, v) = call(
+            &state,
+            "GET",
+            &format!("/api/conversations/{conv}/appointments"),
+            None,
+        );
+        assert_eq!(st, 200);
+        assert_eq!(v["appointments"], json!([]));
+
+        let post = |b: Value| {
+            call(
+                &state,
+                "POST",
+                &format!("/api/conversations/{conv}/appointments"),
+                Some(b),
+            )
+        };
+        let (st, v) =
+            post(json!({ "starts_at": "2027-01-02T17:00:00Z", "ends_at": "2027-01-02T18:00:00Z" }));
+        assert_eq!(
+            (st, v["error"].as_str().unwrap()),
+            (400, "Give the entry a title.")
+        );
+        let (st, v) =
+            post(json!({ "title": "X", "starts_at": "soon", "ends_at": "2027-01-02T18:00:00Z" }));
+        assert_eq!(
+            (st, v["error"].as_str().unwrap()),
+            (400, "Pick a start and end time.")
+        );
+        let (st, v) = post(
+            json!({ "title": "X", "starts_at": "2027-01-02T18:00:00Z", "ends_at": "2027-01-02T17:00:00Z" }),
+        );
+        assert_eq!(
+            (st, v["error"].as_str().unwrap()),
+            (400, "The end time has to be after the start time.")
+        );
+        let (st, v) = post(json!({
+            "title": "  Diary entry  ",
+            "starts_at": "2027-01-02T12:00:00-05:00",
+            "ends_at": "2027-01-02T13:00:00-05:00",
+            "location": "Cafe",
+        }));
+        assert_eq!(st, 201, "{v}");
+        assert_eq!(v["appointment"]["title"], "Diary entry");
+        assert_eq!(v["appointment"]["status"], "planned");
+        assert_eq!(v["appointment"]["starts_at"], "2027-01-02T17:00:00.000Z");
+        assert_eq!(v["appointment"]["location"], "Cafe");
+
+        // Status route: bad value, happy path, wrong conversation 404s.
+        let invite = insert_appt(&state, &conv, "Dinner", "received", "org@example.com");
+        let (st, v) = call(
+            &state,
+            "POST",
+            &format!("/api/conversations/{conv}/appointments/{invite}/status"),
+            Some(json!({ "status": "maybe" })),
+        );
+        assert_eq!(
+            (st, v["error"].as_str().unwrap()),
+            (400, "Pick accepted, declined, or cancelled.")
+        );
+        let (st, _) = call(
+            &state,
+            "POST",
+            &format!("/api/conversations/{other}/appointments/{invite}/status"),
+            Some(json!({ "status": "accepted" })),
+        );
+        assert_eq!(st, 404);
+        let (st, v) = call(
+            &state,
+            "POST",
+            &format!("/api/conversations/{conv}/appointments/{invite}/status"),
+            Some(json!({ "status": "accepted" })),
+        );
+        assert_eq!(st, 200);
+        assert_eq!(v["appointment"]["status"], "accepted");
+        // Answered invites are history: DELETE 404s.
+        let (st, _) = call(
+            &state,
+            "DELETE",
+            &format!("/api/conversations/{conv}/appointments/{invite}"),
+            None,
+        );
+        assert_eq!(st, 404);
+
+        // Pending invite removes, then stays gone; diary hides removed.
+        let pending = insert_appt(&state, &conv, "Tentative", "sent", "");
+        let (st, v) = call(
+            &state,
+            "DELETE",
+            &format!("/api/conversations/{conv}/appointments/{pending}"),
+            None,
+        );
+        assert_eq!(st, 200, "{v}");
+        assert_eq!(v["removed"], true);
+        assert_eq!(v["appointment"]["status"], "removed");
+        let (st, _) = call(
+            &state,
+            "DELETE",
+            &format!("/api/conversations/{conv}/appointments/{pending}"),
+            None,
+        );
+        assert_eq!(st, 404);
+        let (_, v) = call(
+            &state,
+            "GET",
+            &format!("/api/conversations/{conv}/appointments"),
+            None,
+        );
+        let titles: Vec<&str> = v["appointments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["title"].as_str().unwrap())
+            .collect();
+        assert_eq!(titles.len(), 2);
+        assert!(titles.contains(&"Diary entry") && titles.contains(&"Dinner"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn calendar_sync_and_import() {
+        let (root, state) = fixture("calsync");
+        let conv = conv_of(&state, "Ada", "ada@example.com");
+
+        // No feed configured.
+        let (st, v) = call(&state, "POST", "/api/calendar/sync", None);
+        assert_eq!(
+            (st, v["error"].as_str().unwrap()),
+            (400, "Set your calendar feed URL in Settings first.")
+        );
+        // Unreachable feed: 502, and the secret URL never leaks.
+        set_setting(
+            &state,
+            "calendar",
+            "feedUrl",
+            json!("http://127.0.0.1:1/secret-feed-token.ics"),
+        );
+        let (st, v) = call(&state, "POST", "/api/calendar/sync", None);
+        assert_eq!(st, 502, "{v}");
+        assert!(!v["error"].as_str().unwrap().contains("secret-feed-token"));
+
+        // Stub feed with one event naming Ada.
+        let feed = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:lunch@t\r\nDTSTART:20270102T170000Z\r\nDTEND:20270102T180000Z\r\nSUMMARY:Lunch\r\nATTENDEE:mailto:ada@example.com\r\nEND:VEVENT\r\nEND:VCALENDAR";
+        let reply: &'static str = Box::leak(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/calendar\r\nContent-Length: {}\r\n\r\n{feed}",
+                feed.len()
+            )
+            .into_boxed_str(),
+        );
+        let (port, _rx) = http_stub(reply);
+        set_setting(
+            &state,
+            "calendar",
+            "feedUrl",
+            json!(format!("http://127.0.0.1:{port}/feed.ics")),
+        );
+        let (st, v) = call(&state, "POST", "/api/calendar/sync", None);
+        assert_eq!(st, 200, "{v}");
+        assert_eq!(v["events"].as_array().unwrap().len(), 1);
+        assert_eq!(v["events"][0]["key"], "lunch@t::2027-01-02T17:00:00.000Z");
+        assert_eq!(v["events"][0]["matches"][0]["confidence"], "email");
+        assert!(!v["fetched_at"].as_str().unwrap().is_empty());
+        // lastSyncAt persisted to config.json.
+        let saved = fs::read_to_string(state.config_path()).unwrap();
+        assert!(saved.contains("\"lastSyncAt\""), "{saved}");
+        assert!(saved.contains(&format!("127.0.0.1:{port}")));
+
+        // Garbage feed: parse error is a 400.
+        let (port, _rx) = http_stub("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello");
+        set_setting(
+            &state,
+            "calendar",
+            "feedUrl",
+            json!(format!("http://127.0.0.1:{port}/feed.ics")),
+        );
+        let (st, v) = call(&state, "POST", "/api/calendar/sync", None);
+        assert_eq!(st, 400, "{v}");
+        assert!(v["error"].as_str().unwrap().contains("No calendar events"));
+
+        // Import: empty selection, then a mixed batch.
+        let (st, v) = call(
+            &state,
+            "POST",
+            "/api/calendar/import",
+            Some(json!({ "items": [] })),
+        );
+        assert_eq!(
+            (st, v["error"].as_str().unwrap()),
+            (400, "Nothing selected to import.")
+        );
+        let item = |key: &str, extra: Value| {
+            let mut it = json!({
+                "key": key,
+                "summary": "Lunch",
+                "start": "2027-01-02T17:00:00.000Z",
+                "end": "2027-01-02T18:00:00.000Z",
+                "conversation_id": conv,
+            });
+            if let (Value::Object(o), Value::Object(e)) = (&mut it, extra) {
+                o.extend(e);
+            }
+            it
+        };
+        let long_summary = "L".repeat(250);
+        let (st, v) = call(
+            &state,
+            "POST",
+            "/api/calendar/import",
+            Some(json!({ "items": [
+                item("lunch@t::2027-01-02T17:00:00.000Z", json!({ "summary": long_summary })),
+                item("lunch@t::2027-01-02T17:00:00.000Z", json!({})),
+                item("gone@t::x", json!({ "cancelled": true })),
+                item("bad@t::x", json!({ "end": "2027-01-02T16:00:00.000Z" })),
+                item("orphan@t::x", json!({ "conversation_id": "ghost" })),
+                item("noname@t::x", json!({ "summary": "  " })),
+            ]})),
+        );
+        assert_eq!(st, 200, "{v}");
+        assert_eq!(v["imported"], 1);
+        assert_eq!(v["skipped"], 5);
+        let statuses: Vec<&str> = v["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["status"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            statuses,
+            [
+                "imported",
+                "already_imported",
+                "cancelled",
+                "invalid",
+                "no_conversation",
+                "invalid"
+            ]
+        );
+        assert_eq!(v["results"][0]["conversation_id"], json!(conv));
+        // Title sliced to 200 on the stored diary entry.
+        let (_, v) = call(
+            &state,
+            "GET",
+            &format!("/api/conversations/{conv}/appointments"),
+            None,
+        );
+        assert_eq!(v["appointments"].as_array().unwrap().len(), 1);
+        assert_eq!(v["appointments"][0]["title"].as_str().unwrap().len(), 200);
+        assert_eq!(v["appointments"][0]["status"], "planned");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn appointment_rsvp_emails_organizer() {
+        let (root, state) = fixture("rsvp");
+        let conv = conv_of(&state, "Ada", "ada@example.com");
+        let invite = insert_appt(&state, &conv, "Dinner", "received", "org@example.com");
+
+        let (st, v) = call(
+            &state,
+            "POST",
+            &format!("/api/conversations/{conv}/appointments/{invite}/rsvp"),
+            Some(json!({ "response": "maybe" })),
+        );
+        assert_eq!(
+            (st, v["error"].as_str().unwrap()),
+            (400, "Pick accepted or declined.")
+        );
+
+        // Happy path over stub SMTP: METHOD:REPLY .ics to the organizer,
+        // diary updated, outbound message recorded in the thread.
+        let (port, rx) = smtp_stub(1);
+        smtp_settings(&state, port);
+        let (st, v) = call(
+            &state,
+            "POST",
+            &format!("/api/conversations/{conv}/appointments/{invite}/rsvp"),
+            Some(json!({ "response": "accepted" })),
+        );
+        assert_eq!(st, 200, "{v}");
+        assert_eq!(v["rsvp"], true);
+        assert_eq!(v["appointment"]["status"], "accepted");
+        assert_eq!(v["message"]["body"], "Accepted: Dinner");
+        assert_eq!(v["message"]["channel"], "email");
+        let (rcpts, data) = rx.recv().unwrap();
+        assert!(rcpts[0].contains("org@example.com"), "{rcpts:?}");
+        assert!(data.contains("Subject: Accepted: Dinner"), "{data}");
+        assert!(data.contains("reply.ics"), "{data}");
+
+        // Organizer is ourselves: local update only, no mail.
+        let own = insert_appt(&state, &conv, "Solo", "received", "Me@Example.com");
+        let (st, v) = call(
+            &state,
+            "POST",
+            &format!("/api/conversations/{conv}/appointments/{own}/rsvp"),
+            Some(json!({ "response": "declined" })),
+        );
+        assert_eq!(st, 200, "{v}");
+        assert_eq!(v["rsvp"], false);
+        assert_eq!(v["message"], Value::Null);
+        assert_eq!(v["appointment"]["status"], "declined");
+
+        // No organizer: local update only.
+        let bare = insert_appt(&state, &conv, "Bare", "received", "");
+        let (st, v) = call(
+            &state,
+            "POST",
+            &format!("/api/conversations/{conv}/appointments/{bare}/rsvp"),
+            Some(json!({ "response": "accepted" })),
+        );
+        assert_eq!(st, 200, "{v}");
+        assert_eq!(v["rsvp"], false);
+
+        // SMTP down: diary still records the decision, error reported.
+        set_setting(&state, "smtp", "port", json!(1));
+        let far = insert_appt(&state, &conv, "Far", "received", "org@example.com");
+        let (st, v) = call(
+            &state,
+            "POST",
+            &format!("/api/conversations/{conv}/appointments/{far}/rsvp"),
+            Some(json!({ "response": "accepted" })),
+        );
+        assert_eq!(st, 200, "{v}");
+        assert_eq!(v["rsvp"], false);
+        assert_eq!(v["appointment"]["status"], "accepted");
+        assert!(!v["rsvp_error"].as_str().unwrap().is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn conversation_files_search_and_download() {
+        let (root, state) = fixture("files");
+        let conv = conv_of(&state, "Ada", "ada@example.com");
+        let db = state.db.as_ref().unwrap();
+        let mk_msg = |created: Option<&str>, direction: &str| {
+            db.insert_message(NewMessage {
+                conversation_id: conv.clone(),
+                channel: "email".to_string(),
+                direction: direction.to_string(),
+                body: "hi".to_string(),
+                created_at: created.map(|s| s.to_string()),
+                ..Default::default()
+            })
+            .unwrap()
+            .id
+        };
+        let attach = |msg: &str, name: &str, mime: &str, bytes: &[u8]| {
+            let row = db
+                .insert_attachment(msg, name, mime, bytes.len() as i64)
+                .unwrap();
+            fs::create_dir_all(state.data_dir.join("attachments")).unwrap();
+            fs::write(state.data_dir.join("attachments").join(&row.id), bytes).unwrap();
+            row.id
+        };
+        let old_msg = mk_msg(Some("2020-01-01T00:00:00.000Z"), "in");
+        attach(&old_msg, "old.txt", "text/plain", b"old");
+        let new_msg = mk_msg(None, "in");
+        let report = attach(&new_msg, "Report.PDF", "application/pdf", b"%PDF-fake");
+        attach(&new_msg, "100%_done.txt", "text/plain", b"done");
+
+        let (st, _) = call(&state, "GET", "/api/conversations/ghost/files", None);
+        assert_eq!(st, 404);
+        let (st, v) = call(
+            &state,
+            "GET",
+            &format!("/api/conversations/{conv}/files?limit=2"),
+            None,
+        );
+        assert_eq!(st, 200, "{v}");
+        let names: Vec<&str> = v["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["filename"].as_str().unwrap())
+            .collect();
+        assert_eq!(names.len(), 2);
+        assert!(names.contains(&"Report.PDF") && names.contains(&"100%_done.txt"));
+        assert_eq!(v["files"][0]["direction"], "in");
+        assert!(v["files"][0].get("sent_at").is_some());
+
+        // Filename search: case-insensitive, days echoed, old excluded.
+        let (st, v) = call(
+            &state,
+            "GET",
+            &format!("/api/conversations/{conv}/files?q=report"),
+            None,
+        );
+        assert_eq!(st, 200, "{v}");
+        assert_eq!(v["files"].as_array().unwrap().len(), 1);
+        assert_eq!(v["q"], "report");
+        assert_eq!(v["days"], json!(90));
+        // LIKE wildcards in q match literally; fractional days echo raw.
+        let (st, v) = call(
+            &state,
+            "GET",
+            &format!("/api/conversations/{conv}/files?q=%25_&days=1.5"),
+            None,
+        );
+        assert_eq!(st, 200, "{v}");
+        assert_eq!(v["files"].as_array().unwrap().len(), 1);
+        assert_eq!(v["files"][0]["filename"], "100%_done.txt");
+        assert_eq!(v["days"], json!(1.5));
+        let (_, v) = call(
+            &state,
+            "GET",
+            &format!("/api/conversations/{conv}/files?q=old&days=30"),
+            None,
+        );
+        assert_eq!(v["files"].as_array().unwrap().len(), 0);
+        // Non-integer limit: Bun datatype mismatch 500.
+        let (st, v) = call(
+            &state,
+            "GET",
+            &format!("/api/conversations/{conv}/files?limit=abc"),
+            None,
+        );
+        assert_eq!(
+            (st, v["error"].as_str().unwrap()),
+            (500, "datatype mismatch")
+        );
+
+        // Download: bytes, mime, disposition, cache header.
+        let req = Request {
+            method: "GET".to_string(),
+            path: format!("/api/attachments/{report}"),
+            query: String::new(),
+            version: (1, 1),
+            headers: vec![],
+            body: vec![],
+        };
+        let resp = crate::app::handle(&state, &req);
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"%PDF-fake");
+        assert!(resp
+            .headers
+            .iter()
+            .any(|(k, v)| k == "Content-Type" && v == "application/pdf"));
+        assert!(resp
+            .headers
+            .iter()
+            .any(|(k, v)| k == "Content-Disposition" && v == "inline; filename=\"Report.PDF\""));
+        assert!(resp
+            .headers
+            .iter()
+            .any(|(k, v)| k == "Cache-Control" && v == "private, max-age=86400"));
+
+        // Quote in filename is stripped from the disposition; empty mime
+        // falls back to octet-stream.
+        let quoted = attach(&new_msg, "a\"b.txt", "", b"hello");
+        let req = Request {
+            method: "GET".to_string(),
+            path: format!("/api/attachments/{quoted}"),
+            query: String::new(),
+            version: (1, 1),
+            headers: vec![],
+            body: vec![],
+        };
+        let resp = crate::app::handle(&state, &req);
+        assert_eq!(resp.status, 200);
+        assert!(resp
+            .headers
+            .iter()
+            .any(|(k, v)| k == "Content-Disposition" && v == "inline; filename=\"ab.txt\""));
+        assert!(resp
+            .headers
+            .iter()
+            .any(|(k, v)| k == "Content-Type" && v == "application/octet-stream"));
+
+        // Missing row vs missing bytes.
+        let (st, v) = call(&state, "GET", "/api/attachments/ghost", None);
+        assert_eq!((st, v["error"].as_str().unwrap()), (404, "not found"));
+        let orphan = db
+            .insert_attachment(&new_msg, "gone.txt", "text/plain", 3)
+            .unwrap();
+        let (st, v) = call(
+            &state,
+            "GET",
+            &format!("/api/attachments/{}", orphan.id),
+            None,
+        );
+        assert_eq!((st, v["error"].as_str().unwrap()), (404, "file missing"));
         let _ = fs::remove_dir_all(&root);
     }
 }
