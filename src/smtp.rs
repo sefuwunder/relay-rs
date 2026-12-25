@@ -16,7 +16,9 @@
 //! The TS connect timeout is 30s and reads wait forever after that; here
 //! reads/writes also cap at 30s so a silent server cannot pin a thread.
 
+use crate::config::Settings;
 use crate::db::now_millis;
+use crate::fetch::{js_number, js_string_or_empty};
 use crate::tz::{civil_from_millis_utc, weekday_from_days, DAY_MS};
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -57,13 +59,46 @@ pub struct SmtpConfig {
     pub from_name: Option<String>,
 }
 
+impl SmtpConfig {
+    /// `settings.smtp` as the TS passes it to sendMail/validateSmtp.
+    /// String fields take the `String(x || "")` shape; the port goes
+    /// through `Number()` (the settings UI may store it as a string),
+    /// with 0/NaN meaning "default" downstream (`cfg.port || 465`).
+    pub fn from_settings(s: &Settings) -> SmtpConfig {
+        let field = |name: &str| js_string_or_empty(s.get("smtp", name));
+        let port = s.get("smtp", "port").map(js_number).unwrap_or(0.0);
+        let from_name = field("fromName");
+        SmtpConfig {
+            host: field("host"),
+            port: if port.is_finite() && port > 0.0 {
+                port.min(65535.0) as u16
+            } else {
+                0
+            },
+            secure: field("secure"),
+            user: field("user"),
+            pass: field("pass"),
+            from: field("from"),
+            from_name: if from_name.is_empty() {
+                None
+            } else {
+                Some(from_name)
+            },
+        }
+    }
+}
+
 const TIMEOUT_MS: u64 = 30_000;
 
 fn base64(data: &[u8]) -> String {
     const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
     for chunk in data.chunks(3) {
-        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
         let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
         out.push(ALPHABET[(n >> 18) as usize & 63] as char);
         out.push(ALPHABET[(n >> 12) as usize & 63] as char);
@@ -169,9 +204,7 @@ impl SmtpConn {
                     break;
                 }
                 Err(e) => {
-                    if e.kind() == std::io::ErrorKind::TimedOut
-                        || Instant::now() >= deadline
-                    {
+                    if e.kind() == std::io::ErrorKind::TimedOut || Instant::now() >= deadline {
                         return Err(unreachable("timed out".to_string()));
                     }
                     last_err = Some(e);
@@ -401,7 +434,10 @@ fn dot_stuff(text: &str) -> String {
 /// Strip anything that could break a MIME header line.
 fn clean_filename(name: &str) -> String {
     let base = if name.is_empty() { "file" } else { name };
-    let cleaned: String = base.chars().filter(|c| !matches!(c, '\r' | '\n' | '"')).collect();
+    let cleaned: String = base
+        .chars()
+        .filter(|c| !matches!(c, '\r' | '\n' | '"'))
+        .collect();
     let sliced: String = cleaned.chars().take(120).collect();
     if sliced.is_empty() {
         "file".to_string()
@@ -430,8 +466,7 @@ fn b64_chunked(data: &[u8]) -> String {
 fn utc_string(ms: i64) -> String {
     const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
     const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov",
-        "Dec",
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
     let (y, mo, d, h, mi, s, _) = civil_from_millis_utc(ms);
     let wd = weekday_from_days(ms.div_euclid(DAY_MS));
@@ -447,12 +482,7 @@ fn utc_string(ms: i64) -> String {
     )
 }
 
-fn build_message_at(
-    cfg: &SmtpConfig,
-    opts: &SendMailOpts,
-    now_ms: i64,
-    boundary: &str,
-) -> String {
+fn build_message_at(cfg: &SmtpConfig, opts: &SendMailOpts, now_ms: i64, boundary: &str) -> String {
     let from_name = match cfg.from_name.as_deref().filter(|n| !n.is_empty()) {
         Some(n) => format!("\"{}\" ", n.replace('"', "")),
         None => String::new(),
@@ -484,8 +514,11 @@ fn build_message_at(
         headers.push(format!("In-Reply-To: {reply}"));
         headers.push(format!("References: {reply}"));
     }
-    let attachments: Vec<&MailAttachment> =
-        opts.attachments.iter().filter(|a| !a.data.is_empty()).collect();
+    let attachments: Vec<&MailAttachment> = opts
+        .attachments
+        .iter()
+        .filter(|a| !a.data.is_empty())
+        .collect();
     // text.replace(/\r?\n/g, "\n") — a lone \r survives.
     let body_text = {
         let mut normalized = String::new();
@@ -533,30 +566,20 @@ fn build_message_at(
 fn is_js_space(c: char) -> bool {
     matches!(
         c,
-        '\t' | '\n'
-            | '\u{000b}'
-            | '\u{000c}'
-            | '\r'
-            | ' '
-            | '\u{00a0}'
-            | '\u{1680}'
-            | '\u{2000}'..='\u{200a}'
-            | '\u{2028}'
-            | '\u{2029}'
-            | '\u{202f}'
-            | '\u{205f}'
-            | '\u{3000}'
-            | '\u{feff}'
+        '\t' | '\n' | '\u{000b}' | '\u{000c}' | '\r' | ' ' | '\u{00a0}' | '\u{1680}' | '\u{2000}'
+            ..='\u{200a}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202f}'
+                | '\u{205f}'
+                | '\u{3000}'
+                | '\u{feff}'
     )
 }
 
 pub fn build_message(cfg: &SmtpConfig, opts: &SendMailOpts) -> String {
     let now = now_millis();
-    let boundary = format!(
-        "relay-{}-{}",
-        base36(now.max(0) as u64),
-        rand_base36(8)
-    );
+    let boundary = format!("relay-{}-{}", base36(now.max(0) as u64), rand_base36(8));
     build_message_at(cfg, opts, now, &boundary)
 }
 
@@ -682,9 +705,7 @@ mod tests {
 
     /// Stub SMTP server: script of (expect-prefix, reply) steps; captures
     /// the DATA payload. Replies 250 to anything unscripted after EHLO.
-    fn stub_server(
-        script: Vec<(&'static str, &'static str)>,
-    ) -> (u16, mpsc::Receiver<String>) {
+    fn stub_server(script: Vec<(&'static str, &'static str)>) -> (u16, mpsc::Receiver<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let (tx, rx) = mpsc::channel();
@@ -805,9 +826,7 @@ mod tests {
         };
         let msg = build_message_at(&c, &opts, 1_798_035_264_000, "relay-BOUND");
         assert!(msg.contains("Content-Type: multipart/mixed; boundary=\"relay-BOUND\""));
-        assert!(msg.contains(
-            "Content-Type: application/pdf evil; name=\"report.pdf\""
-        ));
+        assert!(msg.contains("Content-Type: application/pdf evil; name=\"report.pdf\""));
         assert!(msg.contains("Content-Disposition: attachment; filename=\"report.pdf\""));
         assert!(!msg.contains("empty.bin"));
         assert!(msg.ends_with("\r\n--relay-BOUND--\r\n"));
@@ -825,9 +844,18 @@ mod tests {
     fn message_id_and_gateway_shapes() {
         let mid = new_message_id();
         assert!(mid.starts_with('<') && mid.ends_with("@relay>"), "{mid}");
-        assert_eq!(gv_gateway_address("(513) 555-1234", false), "5135551234@txt.voice.google.com");
-        assert_eq!(gv_gateway_address("1-513-555-1234", true), "5135551234@mms.voice.google.com");
-        assert_eq!(gv_gateway_address("5551234", false), "5551234@txt.voice.google.com");
+        assert_eq!(
+            gv_gateway_address("(513) 555-1234", false),
+            "5135551234@txt.voice.google.com"
+        );
+        assert_eq!(
+            gv_gateway_address("1-513-555-1234", true),
+            "5135551234@mms.voice.google.com"
+        );
+        assert_eq!(
+            gv_gateway_address("5551234", false),
+            "5551234@txt.voice.google.com"
+        );
     }
 
     #[test]
@@ -839,7 +867,10 @@ mod tests {
         let (port, rx) = stub_server(vec![
             // Leak the strings to get 'static prefixes for the script.
             (Box::leak(user_b64.into_boxed_str()), "334 UGFzc3dvcmQ6\r\n"),
-            (Box::leak(pass_b64.into_boxed_str()), "235 authenticated\r\n"),
+            (
+                Box::leak(pass_b64.into_boxed_str()),
+                "235 authenticated\r\n",
+            ),
         ]);
         let opts = SendMailOpts {
             to: vec!["shy@example.com".into()],
@@ -893,7 +924,10 @@ mod tests {
         unconfigured.host = String::new();
         let e = send_mail(&unconfigured, &SendMailOpts::default()).unwrap_err();
         assert_eq!(e.status, 400);
-        assert_eq!(e.message, "SMTP is not configured \u{2014} add it in Settings");
+        assert_eq!(
+            e.message,
+            "SMTP is not configured \u{2014} add it in Settings"
+        );
 
         // Closed port: bind then drop to get a likely-free port.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -902,8 +936,9 @@ mod tests {
         let e = validate_smtp(&cfg(closed)).unwrap_err();
         assert_eq!(e.status, 0);
         assert!(
-            e.message
-                .starts_with(&format!("mail server not reachable (127.0.0.1:{closed}) \u{2014} ")),
+            e.message.starts_with(&format!(
+                "mail server not reachable (127.0.0.1:{closed}) \u{2014} "
+            )),
             "{}",
             e.message
         );
@@ -926,7 +961,11 @@ mod tests {
         c2.secure = "ssl".into();
         let e2 = validate_smtp(&c2).unwrap_err();
         assert_eq!(e2.status, 0);
-        assert!(e2.message.starts_with("mail server not reachable"), "{}", e2.message);
+        assert!(
+            e2.message.starts_with("mail server not reachable"),
+            "{}",
+            e2.message
+        );
     }
 
     #[test]

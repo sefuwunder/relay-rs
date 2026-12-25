@@ -798,150 +798,164 @@ impl Db {
     }
 
     pub fn create_contact(&self, c: NewContact) -> Result<Contact> {
-        let conn = self.lock();
-        if count_active_contacts(&conn)? >= MAX_PEOPLE {
-            return err(format!(
-                "Relay keeps things small — {MAX_PEOPLE} contacts maximum."
-            ));
+        create_contact_conn(&self.lock(), c)
+    }
+}
+
+pub(crate) fn create_contact_conn(conn: &Connection, c: NewContact) -> Result<Contact> {
+    if count_active_contacts(conn)? >= MAX_PEOPLE {
+        return err(format!(
+            "Relay keeps things small — {MAX_PEOPLE} contacts maximum."
+        ));
+    }
+    let kind = if c.kind.as_deref() == Some("agent") {
+        "agent"
+    } else {
+        "person"
+    };
+    let mut agent_url = c.agent_url.clone().unwrap_or_default().trim().to_string();
+    let mut agent_secret = c.agent_secret.clone().unwrap_or_default();
+    if kind == "agent" {
+        if !(agent_url.starts_with("http://") || agent_url.starts_with("https://")) {
+            return err("Give the agent an endpoint URL (http:// or https://).");
         }
-        let kind = if c.kind.as_deref() == Some("agent") {
-            "agent"
-        } else {
-            "person"
-        };
-        let mut agent_url = c.agent_url.clone().unwrap_or_default().trim().to_string();
-        let mut agent_secret = c.agent_secret.clone().unwrap_or_default();
-        if kind == "agent" {
-            if !(agent_url.starts_with("http://") || agent_url.starts_with("https://")) {
-                return err("Give the agent an endpoint URL (http:// or https://).");
-            }
-        } else {
-            // People never carry agent credentials.
-            agent_url = String::new();
-            agent_secret = String::new();
-        }
-        let row = Contact {
-            id: uid(),
-            name: c.name,
-            email: c.email,
-            gv_number: c.gv_number,
-            matrix_id: c.matrix_id,
-            matrix_room_id: c.matrix_room_id,
-            color: c.color,
-            notes: c.notes,
-            photo: c.photo.unwrap_or_default(),
-            kind: kind.to_string(),
-            agent_url,
-            agent_secret,
-            archived: if c.archived { 1 } else { 0 },
-            cadence_days: Some(valid_cadence(c.cadence_days.unwrap_or(Some(7)))),
-            created_at: now_iso(),
-        };
-        conn.execute(
-            "INSERT INTO contacts (id, name, email, gv_number, matrix_id, matrix_room_id, \
+    } else {
+        // People never carry agent credentials.
+        agent_url = String::new();
+        agent_secret = String::new();
+    }
+    let row = Contact {
+        id: uid(),
+        name: c.name,
+        email: c.email,
+        gv_number: c.gv_number,
+        matrix_id: c.matrix_id,
+        matrix_room_id: c.matrix_room_id,
+        color: c.color,
+        notes: c.notes,
+        photo: c.photo.unwrap_or_default(),
+        kind: kind.to_string(),
+        agent_url,
+        agent_secret,
+        archived: if c.archived { 1 } else { 0 },
+        cadence_days: Some(valid_cadence(c.cadence_days.unwrap_or(Some(7)))),
+        created_at: now_iso(),
+    };
+    conn.execute(
+        "INSERT INTO contacts (id, name, email, gv_number, matrix_id, matrix_room_id, \
              color, notes, photo, kind, agent_url, agent_secret, archived, cadence_days, \
              created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            params![
-                row.id,
-                row.name,
-                row.email,
-                row.gv_number,
-                row.matrix_id,
-                row.matrix_room_id,
-                row.color,
-                row.notes,
-                row.photo,
-                row.kind,
-                row.agent_url,
-                row.agent_secret,
-                row.archived,
-                row.cadence(),
-                row.created_at
-            ],
-        )?;
-        Ok(row)
-    }
+        params![
+            row.id,
+            row.name,
+            row.email,
+            row.gv_number,
+            row.matrix_id,
+            row.matrix_room_id,
+            row.color,
+            row.notes,
+            row.photo,
+            row.kind,
+            row.agent_url,
+            row.agent_secret,
+            row.archived,
+            row.cadence(),
+            row.created_at
+        ],
+    )?;
+    Ok(row)
+}
 
+impl Db {
     pub fn update_contact(&self, id: &str, patch: ContactPatch) -> Result<Option<Contact>> {
-        let conn = self.lock();
-        let Some(cur) = get_contact(&conn, id)? else {
-            return Ok(None);
-        };
-        let mut next = cur;
-        if let Some(v) = patch.name {
-            next.name = v;
-        }
-        if let Some(v) = patch.email {
-            next.email = v;
-        }
-        if let Some(v) = patch.gv_number {
-            next.gv_number = v;
-        }
-        if let Some(v) = patch.matrix_id {
-            next.matrix_id = v;
-        }
-        if let Some(v) = patch.matrix_room_id {
-            next.matrix_room_id = v;
-        }
-        if let Some(v) = patch.color {
-            next.color = v;
-        }
-        if let Some(v) = patch.notes {
-            next.notes = v;
-        }
-        if let Some(v) = patch.photo {
-            next.photo = v;
-        }
-        if let Some(v) = patch.kind {
-            next.kind = v;
-        }
-        if let Some(v) = patch.agent_url {
-            next.agent_url = v;
-        }
-        if let Some(v) = patch.agent_secret {
-            next.agent_secret = v;
-        }
-        if let Some(v) = patch.archived {
-            next.archived = if v { 1 } else { 0 };
-        }
-        if let Some(v) = patch.cadence_days {
-            next.cadence_days = Some(v);
-        }
-        next.cadence_days = Some(valid_cadence(next.cadence()));
-        next.kind = if next.kind == "agent" {
-            "agent"
-        } else {
-            "person"
-        }
-        .to_string();
-        if next.kind == "person" {
-            next.agent_url = String::new();
-            next.agent_secret = String::new();
-        }
-        conn.execute(
-            "UPDATE contacts SET name = ?, email = ?, gv_number = ?, matrix_id = ?, \
+        update_contact_conn(&self.lock(), id, patch)
+    }
+}
+
+pub(crate) fn update_contact_conn(
+    conn: &Connection,
+    id: &str,
+    patch: ContactPatch,
+) -> Result<Option<Contact>> {
+    let Some(cur) = get_contact(conn, id)? else {
+        return Ok(None);
+    };
+    let mut next = cur;
+    if let Some(v) = patch.name {
+        next.name = v;
+    }
+    if let Some(v) = patch.email {
+        next.email = v;
+    }
+    if let Some(v) = patch.gv_number {
+        next.gv_number = v;
+    }
+    if let Some(v) = patch.matrix_id {
+        next.matrix_id = v;
+    }
+    if let Some(v) = patch.matrix_room_id {
+        next.matrix_room_id = v;
+    }
+    if let Some(v) = patch.color {
+        next.color = v;
+    }
+    if let Some(v) = patch.notes {
+        next.notes = v;
+    }
+    if let Some(v) = patch.photo {
+        next.photo = v;
+    }
+    if let Some(v) = patch.kind {
+        next.kind = v;
+    }
+    if let Some(v) = patch.agent_url {
+        next.agent_url = v;
+    }
+    if let Some(v) = patch.agent_secret {
+        next.agent_secret = v;
+    }
+    if let Some(v) = patch.archived {
+        next.archived = if v { 1 } else { 0 };
+    }
+    if let Some(v) = patch.cadence_days {
+        next.cadence_days = Some(v);
+    }
+    next.cadence_days = Some(valid_cadence(next.cadence()));
+    next.kind = if next.kind == "agent" {
+        "agent"
+    } else {
+        "person"
+    }
+    .to_string();
+    if next.kind == "person" {
+        next.agent_url = String::new();
+        next.agent_secret = String::new();
+    }
+    conn.execute(
+        "UPDATE contacts SET name = ?, email = ?, gv_number = ?, matrix_id = ?, \
              matrix_room_id = ?, color = ?, notes = ?, photo = ?, kind = ?, agent_url = ?, \
              agent_secret = ?, archived = ?, cadence_days = ? WHERE id = ?",
-            params![
-                next.name,
-                next.email,
-                next.gv_number,
-                next.matrix_id,
-                next.matrix_room_id,
-                next.color,
-                next.notes,
-                next.photo,
-                next.kind,
-                next.agent_url,
-                next.agent_secret,
-                next.archived,
-                next.cadence(),
-                id
-            ],
-        )?;
-        Ok(Some(next))
-    }
+        params![
+            next.name,
+            next.email,
+            next.gv_number,
+            next.matrix_id,
+            next.matrix_room_id,
+            next.color,
+            next.notes,
+            next.photo,
+            next.kind,
+            next.agent_url,
+            next.agent_secret,
+            next.archived,
+            next.cadence(),
+            id
+        ],
+    )?;
+    Ok(Some(next))
+}
 
+impl Db {
     /// Delete 1:1 conversations with this contact; remove them from groups.
     /// Returns attachment ids removed, so the caller can delete their files.
     pub fn delete_contact(&self, id: &str) -> Result<Vec<String>> {
@@ -1038,6 +1052,14 @@ pub struct NewStagedContact {
     pub met_where: Option<String>,
     pub met_about: Option<String>,
     pub notes: Option<String>,
+}
+
+pub(crate) fn set_staged_status_conn(conn: &Connection, id: &str, status: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE staged_contacts SET status = ? WHERE id = ?",
+        params![status, id],
+    )?;
+    Ok(())
 }
 
 fn get_staged_contact(conn: &Connection, id: &str) -> Result<Option<StagedContact>> {
@@ -1156,12 +1178,7 @@ impl Db {
     }
 
     pub fn set_staged_status(&self, id: &str, status: &str) -> Result<()> {
-        let conn = self.lock();
-        conn.execute(
-            "UPDATE staged_contacts SET status = ? WHERE id = ?",
-            params![status, id],
-        )?;
-        Ok(())
+        set_staged_status_conn(&self.lock(), id, status)
     }
 
     /// One 14-day extension, once ever. Throws otherwise.
@@ -1531,6 +1548,22 @@ impl Db {
         Ok(())
     }
 
+    /// `UPDATE conversations SET name = ?, matrix_room_id = ? WHERE id = ?`
+    /// (the conversation PATCH route).
+    pub fn update_conversation_fields(
+        &self,
+        id: &str,
+        name: &str,
+        matrix_room_id: &str,
+    ) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE conversations SET name = ?, matrix_room_id = ? WHERE id = ?",
+            params![name, matrix_room_id, id],
+        )?;
+        Ok(())
+    }
+
     pub fn mark_read(&self, conv_id: &str) -> Result<()> {
         let conn = self.lock();
         conn.execute(
@@ -1742,6 +1775,63 @@ impl Db {
             ],
         )?;
         Ok(row)
+    }
+
+    /// One message by id (the routes' `SELECT * FROM messages WHERE id = ?`).
+    pub fn get_message(&self, id: &str) -> Result<Option<Message>> {
+        let conn = self.lock();
+        let m = conn
+            .query_row(
+                &format!("SELECT {MESSAGE_COLS} FROM messages WHERE id = ?"),
+                params![id],
+                message_from_row,
+            )
+            .optional()?;
+        Ok(m)
+    }
+
+    /// One message scoped to its conversation (reply/retry lookups).
+    pub fn get_message_in_conversation(&self, id: &str, conv_id: &str) -> Result<Option<Message>> {
+        let conn = self.lock();
+        let m = conn
+            .query_row(
+                &format!(
+                    "SELECT {MESSAGE_COLS} FROM messages \
+                     WHERE id = ? AND conversation_id = ?"
+                ),
+                params![id, conv_id],
+                message_from_row,
+            )
+            .optional()?;
+        Ok(m)
+    }
+
+    /// Flip a failed outbound row to sent in place (retry; `recordSent`).
+    /// Returns the updated row, or None when the id is gone.
+    pub fn mark_message_sent(
+        &self,
+        id: &str,
+        channel: &str,
+        body: &str,
+        subject: &str,
+        external_id: &str,
+        message_id: &str,
+    ) -> Result<Option<Message>> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE messages SET channel = ?, direction = 'out', body = ?, \
+             subject = ?, external_id = ?, message_id = ?, status = 'sent' \
+             WHERE id = ?",
+            params![channel, body, subject, external_id, message_id, id],
+        )?;
+        let m = conn
+            .query_row(
+                &format!("SELECT {MESSAGE_COLS} FROM messages WHERE id = ?"),
+                params![id],
+                message_from_row,
+            )
+            .optional()?;
+        Ok(m)
     }
 
     pub fn has_external_id(&self, external_id: &str) -> Result<bool> {

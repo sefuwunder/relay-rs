@@ -161,6 +161,11 @@ pub fn handle(state: &AppState, req: &Request) -> Response {
         return status(state);
     }
 
+    // ----- API routes (server.rs, TS order) -----
+    if let Some(resp) = crate::server::handle_api(state, req) {
+        return resp;
+    }
+
     // ----- static (tail of the TS fetch handler, verbatim order) -----
     let file_rel = if path == "/" { "/index.html" } else { path };
     if let Some(resp) = serve_static(state, file_rel) {

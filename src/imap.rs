@@ -22,7 +22,9 @@
 //!   socket read/write timeouts are both 30s so a silent server cannot
 //!   pin a thread (same as smtp.rs).
 
+use crate::config::Settings;
 use crate::db::now_millis;
+use crate::fetch::{js_number, js_string_or_empty};
 use crate::tz::local_zone;
 use std::collections::VecDeque;
 use std::io::{Read, Write};
@@ -76,6 +78,27 @@ impl Default for ImapConfig {
     }
 }
 
+impl ImapConfig {
+    /// `settings.imap` as the TS passes it to the imap.ts functions
+    /// (always implicit TLS there; `secure: false` is stub-only).
+    pub fn from_settings(s: &Settings) -> ImapConfig {
+        let field = |name: &str| js_string_or_empty(s.get("imap", name));
+        let port = s.get("imap", "port").map(js_number).unwrap_or(0.0);
+        ImapConfig {
+            host: field("host"),
+            port: if port.is_finite() && port > 0.0 {
+                port.min(65535.0) as u16
+            } else {
+                0
+            },
+            user: field("user"),
+            pass: field("pass"),
+            secure: true,
+            notes_folder: field("notes_folder"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct StarredMail {
     pub uid: String,
@@ -93,20 +116,14 @@ const READ_TIMEOUT_MS: u64 = 30_000;
 pub(crate) fn is_js_space(c: char) -> bool {
     matches!(
         c,
-        '\t' | '\n'
-            | '\u{000b}'
-            | '\u{000c}'
-            | '\r'
-            | ' '
-            | '\u{00a0}'
-            | '\u{1680}'
-            | '\u{2000}'..='\u{200a}'
-            | '\u{2028}'
-            | '\u{2029}'
-            | '\u{202f}'
-            | '\u{205f}'
-            | '\u{3000}'
-            | '\u{feff}'
+        '\t' | '\n' | '\u{000b}' | '\u{000c}' | '\r' | ' ' | '\u{00a0}' | '\u{1680}' | '\u{2000}'
+            ..='\u{200a}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202f}'
+                | '\u{205f}'
+                | '\u{3000}'
+                | '\u{feff}'
     )
 }
 
@@ -207,9 +224,9 @@ fn find_ci(s: &str, pat: &str, from: usize) -> Option<usize> {
 // ---------- charset decoding (TextDecoder subset) ----------
 
 const WIN1252_HIGH: [u32; 32] = [
-    0x20ac, 0x0081, 0x201a, 0x0192, 0x201e, 0x2026, 0x2020, 0x2021, 0x02c6, 0x2030, 0x0160,
-    0x2039, 0x0152, 0x008d, 0x017d, 0x008f, 0x0090, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022,
-    0x2013, 0x2014, 0x02dc, 0x2122, 0x0161, 0x203a, 0x0153, 0x009d, 0x017e, 0x0178,
+    0x20ac, 0x0081, 0x201a, 0x0192, 0x201e, 0x2026, 0x2020, 0x2021, 0x02c6, 0x2030, 0x0160, 0x2039,
+    0x0152, 0x008d, 0x017d, 0x008f, 0x0090, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014,
+    0x02dc, 0x2122, 0x0161, 0x203a, 0x0153, 0x009d, 0x017e, 0x0178,
 ];
 
 fn single_byte(bytes: &[u8], high: &[u32; 128]) -> String {
@@ -355,7 +372,9 @@ fn decode_koi8(bytes: &[u8], ukrainian: bool) -> String {
         .map(|&b| {
             if b < 0x80 {
                 b as char
-            } else if ukrainian && matches!(b, 0xa4 | 0xa6 | 0xa7 | 0xb4 | 0xb6 | 0xb7 | 0xbd | 0xbe) {
+            } else if ukrainian
+                && matches!(b, 0xa4 | 0xa6 | 0xa7 | 0xb4 | 0xb6 | 0xb7 | 0xbd | 0xbe)
+            {
                 match b {
                     0xa4 => '\u{0454}',
                     0xa6 => '\u{0456}',
@@ -564,7 +583,6 @@ impl ImapValue {
             _ => None,
         }
     }
-
 }
 
 fn js_num_string(n: f64) -> String {
@@ -647,7 +665,10 @@ fn parse_imap_value_depth(s: &str, depth: usize) -> (ImapValue, String) {
         .map(|(i, _)| i)
         .unwrap_or(s.len());
     if atom_len > 0 {
-        return (ImapValue::Str(s[..atom_len].to_string()), s[atom_len..].to_string());
+        return (
+            ImapValue::Str(s[..atom_len].to_string()),
+            s[atom_len..].to_string(),
+        );
     }
     (ImapValue::Null, s[c.len_utf8()..].to_string())
 }
@@ -751,12 +772,7 @@ pub fn internal_date_time_to_iso(d: &str) -> String {
                 && t[7].is_ascii_digit();
             if shape {
                 return match mon {
-                    Some(mon) => format!(
-                        "{year}-{:02}-{:0>2}T{}Z",
-                        mon + 1,
-                        day,
-                        &trimmed[..8]
-                    ),
+                    Some(mon) => format!("{year}-{:02}-{:0>2}T{}Z", mon + 1, day, &trimmed[..8]),
                     None => internal_date_to_iso(d),
                 };
             }
@@ -1236,7 +1252,9 @@ fn fetch_envelopes(
                 .find(|(key, _)| key == k)
                 .map(|(_, v)| v.clone())
         };
-        let uid = part("UID").map(|v| v.js_string_or_empty()).unwrap_or_default();
+        let uid = part("UID")
+            .map(|v| v.js_string_or_empty())
+            .unwrap_or_default();
         if uid.is_empty() {
             continue;
         }
@@ -1529,8 +1547,8 @@ pub struct EmailContext {
     pub message_id: String,
     pub from: String,
     pub subject: String,
-    pub date: String, // ISO
-    pub body: String, // plain text
+    pub date: String,      // ISO
+    pub body: String,      // plain text
     pub direction: String, // "in" | "out"
 }
 
@@ -1556,14 +1574,17 @@ pub fn latest_email_with(
             }
         }
         // (kind, box, uid, from, subject, date, message_id)
-        let mut best: Option<(&'static str, String, String, String, String, String, String)> =
-            None;
+        let mut best: Option<(&'static str, String, String, String, String, String, String)> = None;
         for (box_name, kind) in &boxes {
             conn.cmd(
                 "e001",
                 &format!(
                     "{} {}",
-                    if *kind == "inbox" { "SELECT" } else { "EXAMINE" },
+                    if *kind == "inbox" {
+                        "SELECT"
+                    } else {
+                        "EXAMINE"
+                    },
                     qstr(box_name)
                 ),
             )?;
@@ -1954,9 +1975,15 @@ pub fn extract_email(from: &str) -> String {
 
 fn is_skip_sender(email: &str) -> bool {
     // /^(noreply|no-reply|donotreply|mailer-daemon|postmaster)@/i
-    ["noreply@", "no-reply@", "donotreply@", "mailer-daemon@", "postmaster@"]
-        .iter()
-        .any(|p| starts_ci(email, 0, p))
+    [
+        "noreply@",
+        "no-reply@",
+        "donotreply@",
+        "mailer-daemon@",
+        "postmaster@",
+    ]
+    .iter()
+    .any(|p| starts_ci(email, 0, p))
 }
 
 fn is_gv_host(host: &str) -> bool {
@@ -2176,7 +2203,11 @@ fn is_original_message_line(l: &str) -> bool {
 /// /^From: \S/
 fn is_from_header_line(l: &str) -> bool {
     l.starts_with("From: ")
-        && l[6..].chars().next().map(|c| !is_js_space(c)).unwrap_or(false)
+        && l[6..]
+            .chars()
+            .next()
+            .map(|c| !is_js_space(c))
+            .unwrap_or(false)
 }
 
 /// /^(Sent|To|Cc|Date|Subject): /i
@@ -2225,9 +2256,7 @@ fn find_jammed_quote_header(s: &str) -> Option<(usize, usize)> {
 /// None when no text/plain part is present.
 pub fn decode_mime_text(raw: &str) -> Option<String> {
     let lines: Vec<&str> = split_crlf_lines(raw);
-    let mut i = lines
-        .iter()
-        .position(|l| is_content_type_plain(l))?;
+    let mut i = lines.iter().position(|l| is_content_type_plain(l))?;
     let mut encoding = String::new();
     let mut charset = "utf-8".to_string();
     i += 1;
@@ -2536,8 +2565,9 @@ fn clean_gv_name(n: &str) -> String {
     }
     let c = js_trim(c);
     if c.is_empty()
-        || c.chars()
-            .all(|ch| ch.is_ascii_digit() || is_js_space(ch) || matches!(ch, '(' | ')' | '+' | '.' | '-'))
+        || c.chars().all(|ch| {
+            ch.is_ascii_digit() || is_js_space(ch) || matches!(ch, '(' | ')' | '+' | '.' | '-')
+        })
     {
         return String::new();
     }
@@ -2651,7 +2681,9 @@ pub fn harvest_recent_sms(cfg0: &ImapConfig, days: i64) -> Result<SmsHarvest, Im
         // number -> (name, count, last, reply_to), insertion ordered
         let mut agg: Vec<(String, String, i64, String, Option<GvReplyTo>)> = Vec::new();
         for uid in picked {
-            let Some(e) = env_get(&envs, uid) else { continue };
+            let Some(e) = env_get(&envs, uid) else {
+                continue;
+            };
             let rp = rps
                 .iter()
                 .find(|(u, _)| u == uid)
@@ -2743,7 +2775,9 @@ pub fn latest_gv_forward(
         let mut best: Option<GvThreadHead> = None;
         let mut best_date = String::new();
         for uid in picked {
-            let Some(e) = env_get(&envs, uid) else { continue };
+            let Some(e) = env_get(&envs, uid) else {
+                continue;
+            };
             if e.message_id.is_empty() || e.from.is_empty() {
                 continue;
             }
@@ -2861,10 +2895,7 @@ pub fn harvest_sent_contacts(
             return ierr(502, "couldn't find a Sent folder in this mailbox");
         };
         let sel = conn.cmd("h003", &format!("EXAMINE {}", qstr(&sent)))?;
-        let exists = sel
-            .iter()
-            .find_map(|l| parse_exists(l))
-            .unwrap_or(0);
+        let exists = sel.iter().find_map(|l| parse_exists(l)).unwrap_or(0);
         if exists == 0 {
             return Ok(Vec::new());
         }
@@ -2990,13 +3021,13 @@ pub fn fetch_sent_mail(
         };
         conn.cmd("s001", &format!("EXAMINE {}", qstr(&sent)))?;
         let uids = match last_uid {
-            Some(last) => parse_search_uids(&conn.cmd(
+            Some(last) => {
+                parse_search_uids(&conn.cmd("s002", &format!("UID SEARCH UID {}:*", last + 1))?)
+            }
+            None => parse_search_uids(&conn.cmd(
                 "s002",
-                &format!("UID SEARCH UID {}:*", last + 1),
+                &format!("UID SEARCH SINCE {}", since_date(backfill_days)),
             )?),
-            None => parse_search_uids(
-                &conn.cmd("s002", &format!("UID SEARCH SINCE {}", since_date(backfill_days)))?,
-            ),
         };
         if uids.is_empty() {
             return Ok(SentMailResult {
@@ -3005,17 +3036,16 @@ pub fn fetch_sent_mail(
                 max_uid: last_uid,
             });
         }
-        let max_uid = uids
-            .iter()
-            .filter_map(|u| u.parse::<i64>().ok())
-            .max();
+        let max_uid = uids.iter().filter_map(|u| u.parse::<i64>().ok()).max();
         let (from, to) = js_slice_bounds(uids.len(), -max, None);
         let picked = &uids[from..to];
         let envs = fetch_envelopes(&mut conn, "s003", picked)?;
         let bodies = fetch_snippets(&mut conn, "s004", picked, 4000);
         let mut items = Vec::new();
         for uid in picked {
-            let Some(e) = env_get(&envs, uid) else { continue };
+            let Some(e) = env_get(&envs, uid) else {
+                continue;
+            };
             items.push(SentMailItem {
                 uid: uid.clone(),
                 to: e.to.clone(),
@@ -3220,7 +3250,10 @@ fn match_param_name(rest: &str) -> Option<(String, &str)> {
 }
 
 fn param_get<'a>(params: &'a [(String, String)], key: &str) -> Option<&'a str> {
-    params.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+    params
+        .iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.as_str())
 }
 
 fn decode_rfc2231(v: &str) -> String {
@@ -3328,7 +3361,11 @@ fn decode_quoted_printable(s: &str) -> Vec<u8> {
 }
 
 fn decode_part_body(body: &str, encoding: &str) -> Vec<u8> {
-    let enc = lower(if encoding.is_empty() { "7bit" } else { encoding });
+    let enc = lower(if encoding.is_empty() {
+        "7bit"
+    } else {
+        encoding
+    });
     if enc == "base64" {
         let stripped: String = body.chars().filter(|c| !is_js_space(*c)).collect();
         return base64_decode(&stripped);
@@ -3477,8 +3514,7 @@ pub fn fetch_mail_attachments(
                     continue;
                 }
             }
-            let Ok(lines) = conn.cmd("c002", &format!("UID FETCH {uid} (UID BODY.PEEK[])"))
-            else {
+            let Ok(lines) = conn.cmd("c002", &format!("UID FETCH {uid} (UID BODY.PEEK[])")) else {
                 continue; // one bad message never kills the batch
             };
             let raw = extract_literal(&lines);
@@ -3517,7 +3553,10 @@ mod tests {
             "café au lait"
         );
         // iso-8859-1 label decodes as windows-1252 (WHATWG): 0x93 is “.
-        assert_eq!(decode_header("=?ISO-8859-1?Q?=93caf=E9=94?="), "\u{201c}café\u{201d}");
+        assert_eq!(
+            decode_header("=?ISO-8859-1?Q?=93caf=E9=94?="),
+            "\u{201c}café\u{201d}"
+        );
         assert_eq!(decode_header("=?UTF-8?Q?a?= and =?UTF-8?Q?b?="), "a and b");
         // Unknown charset: B falls back to the raw text, Q likewise.
         assert_eq!(decode_header("=?x-nope?B?aGk=?="), "aGk=");
@@ -3538,7 +3577,10 @@ mod tests {
         assert_eq!(rest, " tail");
         // Alternation order: NILX is NIL + "X", 123abc is 123 + "abc".
         assert_eq!(parse_imap_value("NILX"), (ImapValue::Null, "X".into()));
-        assert_eq!(parse_imap_value("123abc"), (ImapValue::Num(123.0), "abc".into()));
+        assert_eq!(
+            parse_imap_value("123abc"),
+            (ImapValue::Num(123.0), "abc".into())
+        );
         assert_eq!(parse_imap_value(""), (ImapValue::Null, "".into()));
         assert_eq!(
             parse_imap_value("\\HasNoChildren"),
@@ -3547,7 +3589,10 @@ mod tests {
         let (v, _) = parse_imap_value("((\"Name\" NIL \"mbox\" \"host\"))");
         assert_eq!(addr_text(&v.as_list().unwrap()[0]), "Name <mbox@host>");
 
-        assert_eq!(internal_date_to_iso("15-Sep-2026 10:23:45 +0000"), "2026-09-15");
+        assert_eq!(
+            internal_date_to_iso("15-Sep-2026 10:23:45 +0000"),
+            "2026-09-15"
+        );
         assert_eq!(internal_date_to_iso("5-sep-2026"), "2026-09-05");
         assert_eq!(internal_date_to_iso("15-Xxx-2026"), "");
         assert_eq!(internal_date_to_iso("bogus"), "");
@@ -3558,7 +3603,10 @@ mod tests {
         assert_eq!(internal_date_time_to_iso("17-Sep-2026"), "2026-09-17");
         assert_eq!(internal_date_time_to_iso("bogus"), "");
 
-        assert_eq!(extract_email("Acela <Acela@Example.COM>"), "acela@example.com");
+        assert_eq!(
+            extract_email("Acela <Acela@Example.COM>"),
+            "acela@example.com"
+        );
         assert_eq!(extract_email("bare@Example.com"), "bare@example.com");
         assert_eq!(extract_email("no address"), "no address");
         assert_eq!(extract_email("<a@b>"), "a@b");
@@ -3570,8 +3618,14 @@ mod tests {
             parse_gv_number("12014720451.15139672841.X47VN2Z@txt.voice.google.com"),
             "5139672841"
         );
-        assert_eq!(parse_gv_number("15553334444@mms.voice.google.com"), "5553334444");
-        assert_eq!(parse_gv_number("5551112222@txt.voice.google.com"), "5551112222");
+        assert_eq!(
+            parse_gv_number("15553334444@mms.voice.google.com"),
+            "5553334444"
+        );
+        assert_eq!(
+            parse_gv_number("5551112222@txt.voice.google.com"),
+            "5551112222"
+        );
         assert_eq!(parse_gv_number("friend@example.com"), "");
         assert_eq!(
             gv_number_from(
@@ -3581,7 +3635,10 @@ mod tests {
             ),
             "5139672841"
         );
-        assert_eq!(gv_number_from("a@b.c", "call (513) 967-2841", "<x@y.z>"), "");
+        assert_eq!(
+            gv_number_from("a@b.c", "call (513) 967-2841", "<x@y.z>"),
+            ""
+        );
 
         assert_eq!(
             strip_gv_footer(
@@ -3590,18 +3647,19 @@ mod tests {
             "hey mom"
         );
         assert_eq!(
-            strip_gv_footer("<https://voice.google.com>\nhello\nYOUR ACCOUNT <https://voice.google.com> HELP"),
+            strip_gv_footer(
+                "<https://voice.google.com>\nhello\nYOUR ACCOUNT <https://voice.google.com> HELP"
+            ),
             "hello"
         );
 
         assert_eq!(
-            strip_email_quotes("new stuff\n\nOn Tue, Sep 15, 2026 at 9:17 PM Sefu <s@x> wrote:\n> old"),
+            strip_email_quotes(
+                "new stuff\n\nOn Tue, Sep 15, 2026 at 9:17 PM Sefu <s@x> wrote:\n> old"
+            ),
             "new stuff"
         );
-        assert_eq!(
-            strip_email_quotes("hi\n-- \nSignature\nmore"),
-            "hi"
-        );
+        assert_eq!(strip_email_quotes("hi\n-- \nSignature\nmore"), "hi");
         assert_eq!(
             strip_email_quotes("hi\n-----Original Message-----\nFrom: a@b"),
             "hi"
@@ -3634,11 +3692,17 @@ mod tests {
         );
 
         let body = "<https://voice.google.com>\nHello,\n\nYou missed a call from Acela (513) 967-2841.\ncall back";
-        let r = parse_missed_call("Google Voice <voice-noreply@google.com>", "New missed call from Acela.", body)
-            .unwrap();
+        let r = parse_missed_call(
+            "Google Voice <voice-noreply@google.com>",
+            "New missed call from Acela.",
+            body,
+        )
+        .unwrap();
         assert_eq!(r.name, "Acela");
         assert_eq!(r.digits, "5139672841");
-        assert!(parse_missed_call("friend@example.com", "New missed call from Acela.", body).is_none());
+        assert!(
+            parse_missed_call("friend@example.com", "New missed call from Acela.", body).is_none()
+        );
         assert!(parse_missed_call(
             "voice-noreply@google.com",
             "New text message from Acela (SMS)",
@@ -3648,7 +3712,7 @@ mod tests {
         let dots = parse_missed_call(
             "voice-noreply@google.com",
             "New missed call from Bob.",
-            "You missed a call from Bob 513.967.2841."
+            "You missed a call from Bob 513.967.2841.",
         )
         .unwrap();
         assert_eq!(dots.digits, "5139672841");
@@ -3725,7 +3789,11 @@ mod tests {
     /// Accept `conns` connections; `handler` maps a command (tag
     /// stripped) to a response template where `{tag}` is substituted.
     /// Returns the port and a receiver of every command line seen.
-    fn stub_server<F>(conns: usize, greeting: &'static str, handler: F) -> (u16, mpsc::Receiver<String>)
+    fn stub_server<F>(
+        conns: usize,
+        greeting: &'static str,
+        handler: F,
+    ) -> (u16, mpsc::Receiver<String>)
     where
         F: Fn(&str) -> String + Send + Sync + 'static,
     {
@@ -3735,7 +3803,9 @@ mod tests {
         let handler = Arc::new(handler);
         thread::spawn(move || {
             for _ in 0..conns {
-                let Ok((sock, _)) = listener.accept() else { break };
+                let Ok((sock, _)) = listener.accept() else {
+                    break;
+                };
                 sock.set_read_timeout(Some(Duration::from_secs(5))).ok();
                 let mut reader = BufReader::new(sock.try_clone().unwrap());
                 let mut writer = sock;
@@ -3753,9 +3823,8 @@ mod tests {
                     let tag = split.next().unwrap_or("").to_string();
                     let cmd = split.next().unwrap_or("");
                     if cmd.to_ascii_uppercase().starts_with("LOGOUT") {
-                        let _ = writer.write_all(
-                            format!("* BYE bye\r\n{tag} OK logged out\r\n").as_bytes(),
-                        );
+                        let _ = writer
+                            .write_all(format!("* BYE bye\r\n{tag} OK logged out\r\n").as_bytes());
                         break;
                     }
                     let resp = handler(cmd).replace("{tag}", &tag);
@@ -3776,15 +3845,9 @@ mod tests {
         out
     }
 
-    fn envelope(
-        subject: &str,
-        from: (&str, &str, &str),
-        to: &[(&str, &str)],
-        mid: &str,
-    ) -> String {
-        let addr = |name: &str, mbox: &str, host: &str| {
-            format!("(\"{name}\" NIL \"{mbox}\" \"{host}\")")
-        };
+    fn envelope(subject: &str, from: (&str, &str, &str), to: &[(&str, &str)], mid: &str) -> String {
+        let addr =
+            |name: &str, mbox: &str, host: &str| format!("(\"{name}\" NIL \"{mbox}\" \"{host}\")");
         let to_list = if to.is_empty() {
             "NIL".to_string()
         } else {
@@ -3823,7 +3886,11 @@ mod tests {
         );
         let env12 = envelope(
             "New text message from Acela (513) 967-2841",
-            ("Acela (SMS)", "12014720451.15139672841.TOK", "txt.voice.google.com"),
+            (
+                "Acela (SMS)",
+                "12014720451.15139672841.TOK",
+                "txt.voice.google.com",
+            ),
             &[("me", "example.com")],
             "<m12@google.com>",
         );
@@ -3900,10 +3967,14 @@ mod tests {
 
         let cmds = drain(&rx);
         assert!(
-            cmds.iter().any(|c| c.contains("UID STORE 11,12 +FLAGS (\\Seen)")),
+            cmds.iter()
+                .any(|c| c.contains("UID STORE 11,12 +FLAGS (\\Seen)")),
             "{cmds:?}"
         );
-        assert!(cmds.iter().any(|c| c.contains("LOGIN \"me@example.com\"")), "{cmds:?}");
+        assert!(
+            cmds.iter().any(|c| c.contains("LOGIN \"me@example.com\"")),
+            "{cmds:?}"
+        );
         // The password only ever travels in the LOGIN command itself.
         assert_eq!(
             cmds.iter().filter(|c| c.contains("hunter2")).count(),
@@ -3918,7 +3989,10 @@ mod tests {
         let mut c = cfg(993);
         c.host = "  ".into();
         let e = validate_imap(&c).unwrap_err();
-        assert_eq!((e.status, e.message.as_str()), (400, "mail host is required"));
+        assert_eq!(
+            (e.status, e.message.as_str()),
+            (400, "mail host is required")
+        );
         let mut c = cfg(993);
         c.pass = String::new();
         assert_eq!(validate_imap(&c).unwrap_err().status, 400);
@@ -3958,7 +4032,10 @@ mod tests {
         let (port, _rx) = stub_server(1, "* BYE go away\r\n", |_| "{tag} OK\r\n".into());
         let e = validate_imap(&cfg(port)).unwrap_err();
         assert_eq!(e.status, 502);
-        assert_eq!(e.message, "mail server did not greet properly: * BYE go away");
+        assert_eq!(
+            e.message,
+            "mail server did not greet properly: * BYE go away"
+        );
 
         // Closed port.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -3967,8 +4044,9 @@ mod tests {
         let e = validate_imap(&cfg(closed)).unwrap_err();
         assert_eq!(e.status, 0);
         assert!(
-            e.message
-                .starts_with(&format!("mail server not reachable (127.0.0.1:{closed}) \u{2014} ")),
+            e.message.starts_with(&format!(
+                "mail server not reachable (127.0.0.1:{closed}) \u{2014} "
+            )),
             "{}",
             e.message
         );
@@ -3979,7 +4057,11 @@ mod tests {
         c.secure = true;
         let e = validate_imap(&c).unwrap_err();
         assert_eq!(e.status, 0);
-        assert!(e.message.starts_with("mail server not reachable"), "{}", e.message);
+        assert!(
+            e.message.starts_with("mail server not reachable"),
+            "{}",
+            e.message
+        );
     }
 
     #[test]
@@ -3995,7 +4077,11 @@ mod tests {
                     "16-Sep-2026 10:00:00 +0000".into(),
                     envelope(
                         "New text message from Acela (513) 967-2841",
-                        ("Acela (SMS)", "12014720451.15139672841.TOK", "txt.voice.google.com"),
+                        (
+                            "Acela (SMS)",
+                            "12014720451.15139672841.TOK",
+                            "txt.voice.google.com",
+                        ),
                         &[("me", "example.com")],
                         "<gv21@google.com>",
                     ),
@@ -4004,7 +4090,11 @@ mod tests {
                     "17-Sep-2026 10:00:00 +0000".into(),
                     envelope(
                         "New text message from Acela (513) 967-2841",
-                        ("Acela (SMS)", "12014720451.15139672841.TOK", "txt.voice.google.com"),
+                        (
+                            "Acela (SMS)",
+                            "12014720451.15139672841.TOK",
+                            "txt.voice.google.com",
+                        ),
                         &[("me", "example.com")],
                         "<gv22@google.com>",
                     ),
@@ -4061,11 +4151,7 @@ mod tests {
             } else if up.starts_with("LIST") {
                 "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n* LIST (\\HasNoChildren) \"/\" \"Sent Items\"\r\n* LIST (\\HasNoChildren) \"/\" \"[Gmail]/Sent Mail\"\r\n{tag} OK listed\r\n".into()
             } else if up.starts_with("SELECT") || up.starts_with("EXAMINE") {
-                let name = cmd
-                    .split('"')
-                    .nth(1)
-                    .unwrap_or("INBOX")
-                    .to_string();
+                let name = cmd.split('"').nth(1).unwrap_or("INBOX").to_string();
                 *box_name = name;
                 "* 2 EXISTS\r\n{tag} OK selected\r\n".into()
             } else if up.contains("SEARCH") {
@@ -4076,10 +4162,18 @@ mod tests {
                         ""
                     }
                 } else if up.contains("OR FROM") {
-                    if box_name.contains("Sent") { "42" } else { "41" }
+                    if box_name.contains("Sent") {
+                        "42"
+                    } else {
+                        "41"
+                    }
                 } else if up.contains("SEARCH UID ") {
                     // watermark: UID 32:* -> 32; UID 33:* -> none
-                    if up.contains("UID 32:*") { "32" } else { "" }
+                    if up.contains("UID 32:*") {
+                        "32"
+                    } else {
+                        ""
+                    }
                 } else if box_name.contains("Sent") {
                     "31 32"
                 } else {
@@ -4190,12 +4284,9 @@ mod tests {
         assert_eq!(found[0].1.to, vec!["pal@example.com"]);
 
         // Attachments: size gate skips 52.
-        let atts = fetch_mail_attachments(
-            &cfg(port),
-            &["51".to_string(), "52".to_string()],
-            "INBOX",
-        )
-        .unwrap();
+        let atts =
+            fetch_mail_attachments(&cfg(port), &["51".to_string(), "52".to_string()], "INBOX")
+                .unwrap();
         assert_eq!(atts.len(), 1);
         assert_eq!(atts[0].0, "51");
         assert_eq!(atts[0].1[0].filename, "contract.pdf");
@@ -4210,7 +4301,10 @@ mod tests {
                 .any(|c| c.contains("EXAMINE \"[Gmail]/Sent Mail\"")),
             "{cmds:?}"
         );
-        assert!(cmds.iter().any(|c| c.contains("UID SEARCH UID 32:*")), "{cmds:?}");
+        assert!(
+            cmds.iter().any(|c| c.contains("UID SEARCH UID 32:*")),
+            "{cmds:?}"
+        );
         assert_eq!(
             cmds.iter().filter(|c| c.contains("BODY.PEEK[]")).count(),
             1,

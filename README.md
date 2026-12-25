@@ -76,7 +76,14 @@ verbatim):
   Both sit on a shared hand-rolled `fetch.rs` client (redirects per
   the fetch spec, Authorization stripped cross-origin) extracted from
   calfeed, which keeps its stricter same-scheme policy
-- [ ] 9. Server routes I (contacts, conversations, messages, groups)
+- [x] 9. Server routes I — contacts (incl. agent contacts with
+  presence-only credentials, Gravatar/photo avatars), Greenroom staged
+  contacts (draft/extend/release/promote-with-swap), conversations and
+  groups (archive, hidden archived DMs), messages: email/SMS/Matrix/
+  agent send, multipart attachments, inline calendar invitations,
+  failed-message recording + retry, read/seed-email. Sending helpers
+  (`sendConversationMessage`, agent chat) ported with them; JSON key
+  order differs from Bun's (serde_json sorts), field sets do not
 - [ ] 10. Server routes II (files, appointments/diary, calendar sync)
 - [ ] 11. Server routes III (commitments/settings APIs, poll loops)
 - [ ] 12. `ninep.rs` + `ninep-server.rs` (read-only 9P, port 9006)
@@ -84,8 +91,10 @@ verbatim):
 - [ ] 14. Hardening + cutover doc
 
 Until the port completes, the Bun app remains the one to run; relay-rs
-only answers `/api/status` (counting contacts in the real DB, which
-it opens and migrates at boot) and serves the frontend shell.
+answers `/api/status` plus the contacts/conversations/messages API
+against the real DB (which it opens and migrates at boot) and serves
+the frontend shell. Settings, calendar, commitments, files, and the
+poll loops are still to come (units 10–11).
 
 ## Tests
 
