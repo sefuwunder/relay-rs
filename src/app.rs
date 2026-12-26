@@ -28,11 +28,41 @@ pub struct LastPoll {
     pub matrix_error: Option<String>,
 }
 
+/// `sentCache` in server.ts (5-minute harvest cache).
+#[derive(Clone, Debug)]
+pub struct SentCache {
+    pub at_ms: i64,
+    /// (name, email, count)
+    pub contacts: Vec<(String, String, i64)>,
+}
+
+/// One `smsCache` conversation (the TS cache type omits `replyTo`, but
+/// the harvested objects carry it and the route spreads it out).
+#[derive(Clone, Debug)]
+pub struct SmsConversation {
+    pub number: String,
+    pub name: String,
+    pub count: i64,
+    pub last_date: String,
+    /// (messageId, from, subject)
+    pub reply_to: Option<(String, String, String)>,
+}
+
+/// `smsCache` in server.ts (5-minute harvest cache).
+#[derive(Clone, Debug)]
+pub struct SmsCache {
+    pub at_ms: i64,
+    pub conversations: Vec<SmsConversation>,
+    pub scanned: i64,
+}
+
 pub struct AppState {
     pub public_dir: PathBuf,
     pub data_dir: PathBuf,
     pub settings: RwLock<Settings>,
     pub last_poll: Mutex<LastPoll>,
+    pub sent_cache: Mutex<Option<SentCache>>,
+    pub sms_cache: Mutex<Option<SmsCache>>,
     /// Opened at boot by main (schema + migrations, like openDb). None in
     /// tests that only exercise static/status against fixture dirs.
     pub db: Option<Arc<Db>>,
@@ -45,6 +75,8 @@ impl AppState {
             data_dir,
             settings: RwLock::new(settings),
             last_poll: Mutex::new(LastPoll::default()),
+            sent_cache: Mutex::new(None),
+            sms_cache: Mutex::new(None),
             db: None,
         }
     }

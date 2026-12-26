@@ -158,6 +158,33 @@ impl Settings {
             .unwrap_or("")
     }
 
+    /// `settings[section] = { ...settings[section], ...vals }` (the
+    /// settings POST route): object fields spread over the section;
+    /// a string/array spreads index keys; anything else spreads nothing.
+    pub fn merge_section(&mut self, section: &str, vals: &Value) {
+        let Some(base) = self.value.get_mut(section).and_then(Value::as_object_mut) else {
+            return;
+        };
+        match vals {
+            Value::Object(fields) => {
+                for (k, v) in fields {
+                    base.insert(k.clone(), v.clone());
+                }
+            }
+            Value::String(s) => {
+                for (i, ch) in s.chars().enumerate() {
+                    base.insert(i.to_string(), Value::String(ch.to_string()));
+                }
+            }
+            Value::Array(items) => {
+                for (i, v) in items.iter().enumerate() {
+                    base.insert(i.to_string(), v.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub fn section(&self, section: &str) -> Map<String, Value> {
         self.value
             .get(section)

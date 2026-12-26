@@ -92,16 +92,26 @@ verbatim):
   filename search, attachment download (inline disposition, private
   cache). The 24h stale-invite sweep lives in `db.rs`; its poll-loop
   caller lands with unit 11
-- [ ] 11. Server routes III (commitments/settings APIs, poll loops)
+- [x] 11. Server routes III — relay email/notes feeds (Switchboard /
+  Abba), settings (presence-only secrets, `__KEEP__` merge, service
+  tests), Matrix rooms, Google OAuth/contacts/import/disconnect,
+  recent-SMS + sent-contact harvests (5-minute caches), commitments /
+  decisions / suggestions / nudges APIs with JSON+CSV export, manual
+  poll, participant migration; the poll loops themselves (IMAP unseen
+  import incl. GV SMS/missed-call/Greenroom, inbound attachments +
+  .ics ingest, sent-mail UID-watermark sync, notes folder, Matrix
+  /sync) on detached threads at the TS cadences, plus the boot repair
+  sweeps (GV footer scrub, truncated-body/Message-ID repair,
+  quote-strip)
 - [ ] 12. `ninep.rs` + `ninep-server.rs` (read-only 9P, port 9006)
 - [ ] 13. Parity pass (TS test checks ported, stubbed backends)
 - [ ] 14. Hardening + cutover doc
 
 Until the port completes, the Bun app remains the one to run; relay-rs
-answers `/api/status` plus the contacts/conversations/messages,
-appointments/calendar, and files API against the real DB (which it
-opens and migrates at boot) and serves the frontend shell. Settings,
-commitments, and the poll loops are still to come (unit 11).
+now answers the full REST API against the real DB (which it opens and
+migrates at boot), serves the frontend shell, and runs the mail/Matrix
+poll loops. Still to come: the read-only 9P surface (unit 12), the
+parity pass (13), and hardening + cutover doc (14).
 
 ## Tests
 

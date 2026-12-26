@@ -1,10 +1,12 @@
-//! Server routes I+II (units 9–10): contacts, Greenroom staged contacts,
-//! conversations/groups, messages (send/retry/read/seed-email),
-//! appointments/diary, calendar-feed sync/import, invite
-//! status/remove/RSVP, shared files + attachment download, and the
-//! sending helpers they share — port of the corresponding sections of
-//! `src/server.ts`, behavior-verbatim (error strings, status codes, JSON
-//! fields, caps). Later units add the remaining routes in TS order.
+//! Server routes I+II+III (units 9–11): contacts, Greenroom staged
+//! contacts, conversations/groups, messages (send/retry/read/
+//! seed-email), appointments/diary, calendar-feed sync/import, invite
+//! status/remove/RSVP, shared files + attachment download, relay
+//! feeds, settings, Google contacts, harvests, commitments/decisions/
+//! suggestions/nudges APIs, manual poll + participant migration, the
+//! poll loops (mail/notes/sent/Matrix) and boot repair sweeps — port
+//! of the corresponding sections of `src/server.ts`, behavior-verbatim
+//! (error strings, status codes, JSON fields, caps).
 //!
 //! Deviations, all in corners the TS gets from the JS/Bun runtime:
 //! - A JSON body that is not an object (`null`, a bare string/number)
@@ -22,10 +24,21 @@
 //! - The "Agent unreachable: …" notice carries the transport error's
 //!   own text (Bun: "ECONNREFUSED: Unable to connect…", here the OS
 //!   error string), as the TS carries Bun's.
+//! - The Google redirect URI is built from the Host header over plain
+//!   HTTP (Bun builds it from req.url; there is no TLS listener).
+//! - Poll timers are detached threads with the TS cadences; a poll
+//!   that overruns its interval delays the next one instead of
+//!   overlapping it (setInterval would overlap).
 
 use crate::app::AppState;
 use crate::calfeed::{fetch_ical_feed, preview_from_feed_text};
-use crate::commitments::track_message;
+use crate::commitments::{
+    confirm_suggestion, create_commitment, create_decision, delete_commitment, delete_decision,
+    dismiss_suggestion, export_csv, export_json, list_all_commitments, list_all_decisions,
+    list_commitments, list_decisions, list_due_commitments, list_suggestions, patch_commitment,
+    patch_decision, record_nudge, sweep_expired_suggestions, teach_from_manual, track_message,
+    CommitmentPatch, ConfirmOpts, DecisionPatch, NewCommitment, NewDecision,
+};
 use crate::config::Settings;
 use crate::db::{
     is_staged_member_id, norm_gv_digits, Contact, ContactPatch, Conversation, Db, DbError, Message,
@@ -34,12 +47,21 @@ use crate::db::{
 };
 use crate::fetch::{fetch, js_number, js_string, js_string_or_empty, js_truthy, FetchErrorKind};
 use crate::http::{Request, Response};
-use crate::ical::{build_ics, new_event_uid, BuildIcsOpts};
-use crate::imap::{latest_email_with, latest_gv_forward, ImapConfig, ImapError};
-use crate::matrix::{matrix_send, MatrixConfig, MatrixError};
+use crate::ical::{build_ics, new_event_uid, parse_ics, BuildIcsOpts};
+use crate::imap::{
+    extract_email, fetch_inbox_body, fetch_inbox_message_id, fetch_mail_attachments,
+    fetch_sent_mail, fetch_unseen, gv_number_from, harvest_recent_sms, harvest_sent_contacts,
+    latest_email_with, latest_gv_forward, lookup_envelopes_by_message_id, parse_gv_number,
+    parse_missed_call, strip_email_quotes, strip_gv_footer, validate_imap, ImapConfig, ImapError,
+    SentMailItem, UnseenMail,
+};
+use crate::matrix::{
+    matrix_rooms, matrix_send, matrix_sync, validate_matrix, MatrixConfig, MatrixError,
+};
+use crate::nudges::{dismiss_nudge, list_nudges, snooze_nudge};
 use crate::smtp::{
-    gv_gateway_address, new_message_id, send_mail, MailAttachment, SendMailOpts, SmtpConfig,
-    SmtpError,
+    gv_gateway_address, new_message_id, send_mail, validate_smtp, MailAttachment, SendMailOpts,
+    SmtpConfig, SmtpError,
 };
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -48,6 +70,7 @@ use std::path::PathBuf;
 
 // ---------- errors (`errMsg` / `atErr`) ----------
 
+#[derive(Debug)]
 pub enum ApiError {
     /// A plain `Error` — 500 with its message.
     Plain(String),
@@ -2720,6 +2743,2120 @@ fn attachment_download(state: &AppState, att_id: &str) -> ApiResult<Response> {
         .header("Cache-Control", "private, max-age=86400"))
 }
 
+// ---------- relay feeds / settings / google / harvests (unit 11) ----------
+
+/// `Math.max(0, Number(param || 0) || 0)` + the seconds/ms magnitude
+/// check + `new Date(sinceMs).toISOString()` (RangeError past the JS
+/// Date range). Returns the since ISO string.
+fn feed_since_iso(req: &Request) -> ApiResult<String> {
+    let raw = req.query_param("since").unwrap_or_default();
+    let n = if raw.is_empty() {
+        0.0
+    } else {
+        js_number(&Value::String(raw))
+    };
+    let since = if n == 0.0 || n.is_nan() {
+        0.0
+    } else {
+        n.max(0.0)
+    };
+    let since_ms = if since > 0.0 && since < 1e12 {
+        since * 1000.0
+    } else {
+        since
+    };
+    if !since_ms.is_finite() || since_ms > 8.64e15 {
+        return plain("Invalid time value");
+    }
+    Ok(crate::db::iso_from_millis(since_ms.trunc() as i64))
+}
+
+/// `Math.min(200, Math.max(1, Number(param || 50) || 50))`; a
+/// non-integer limit binds as a SQLite datatype mismatch in Bun.
+fn feed_limit(req: &Request) -> ApiResult<i64> {
+    let raw = req.query_param("limit").unwrap_or_default();
+    let n = if raw.is_empty() {
+        50.0
+    } else {
+        js_number(&Value::String(raw))
+    };
+    let n = if n == 0.0 || n.is_nan() { 50.0 } else { n };
+    let limit = n.clamp(1.0, 200.0);
+    if limit.fract() != 0.0 {
+        return plain("datatype mismatch");
+    }
+    Ok(limit as i64)
+}
+
+/// `Math.floor(Date.parse(iso) / 1000) || 0`.
+fn epoch_secs(iso: &str) -> i64 {
+    match crate::tz::parse_iso_millis(iso) {
+        Some(ms) => ms.div_euclid(1000),
+        None => 0,
+    }
+}
+
+/// GET /api/relay/emails — Switchboard incremental-sync feed.
+fn relay_emails(state: &AppState, req: &Request) -> ApiResult<Response> {
+    let db = db(state)?;
+    let since_iso = feed_since_iso(req)?;
+    let limit = feed_limit(req)?;
+    let settings = settings(state);
+    let rows = db.list_email_messages(&since_iso, limit)?;
+    let mut emails = Vec::new();
+    for r in &rows {
+        let parts: Vec<String> = serde_json::from_str::<Value>(if r.participants.is_empty() {
+            "[]"
+        } else {
+            &r.participants
+        })
+        .ok()
+        .and_then(|v| match v {
+            Value::Array(items) => Some(
+                items
+                    .iter()
+                    .filter_map(|i| i.as_str().map(str::to_string))
+                    .collect(),
+            ),
+            _ => None,
+        })
+        .unwrap_or_default();
+        let mut contacts = Vec::new();
+        for id in &parts {
+            if let Some(c) = db.get_contact(id)? {
+                contacts.push(c);
+            }
+        }
+        let (from, from_name, to) = if r.direction == "out" {
+            let from = {
+                let f = js_string_or_empty(settings.get("smtp", "from"));
+                if f.is_empty() {
+                    js_string_or_empty(settings.get("imap", "user"))
+                } else {
+                    f
+                }
+            };
+            let to = contacts
+                .iter()
+                .map(|c| c.email.clone())
+                .filter(|e| !e.is_empty())
+                .collect::<Vec<_>>()
+                .join(", ");
+            (from, "me".to_string(), to)
+        } else {
+            let sender = contacts.first();
+            (
+                sender.map(|c| c.email.clone()).unwrap_or_default(),
+                sender.map(|c| c.name.clone()).unwrap_or_default(),
+                js_string_or_empty(settings.get("imap", "user")),
+            )
+        };
+        emails.push(json!({
+            "id": r.id,
+            "from": from,
+            "from_name": from_name,
+            "to": to,
+            "subject": r.subject,
+            "snippet": js_slice(&r.body, 200),
+            "date": epoch_secs(&r.created_at),
+            "has_attachments": r.has_attachments > 0,
+        }));
+    }
+    Ok(json_resp(200, json!({ "emails": emails })))
+}
+
+/// GET /api/relay/notes-emails — Abba notes ingest feed.
+fn relay_notes_emails(state: &AppState, req: &Request) -> ApiResult<Response> {
+    let db = db(state)?;
+    let since_iso = feed_since_iso(req)?;
+    let limit = feed_limit(req)?;
+    let rows = db.list_notes_mail(&since_iso, limit)?;
+    let emails: Vec<Value> = rows
+        .iter()
+        .map(|r| {
+            json!({
+                "id": r.id,
+                "message_id": r.message_id,
+                "subject": r.subject,
+                "body": r.body,
+                "from": r.from_addr,
+                "date": epoch_secs(&r.date_iso),
+            })
+        })
+        .collect();
+    Ok(json_resp(200, json!({ "emails": emails })))
+}
+
+fn settings_get(state: &AppState) -> ApiResult<Response> {
+    let s = settings(state);
+    // Spread the section, drop the secret (pass/token: undefined in
+    // the TS, which JSON.stringify omits), report presence only.
+    let strip = |section: &str, secret: &str, has: &str| -> Value {
+        let mut obj = s.section(section);
+        obj.remove(secret);
+        obj.insert(has.to_string(), json!(s.truthy(section, secret)));
+        Value::Object(obj)
+    };
+    Ok(json_resp(
+        200,
+        json!({
+            "smtp": strip("smtp", "pass", "hasPass"),
+            "imap": strip("imap", "pass", "hasPass"),
+            "matrix": strip("matrix", "token", "hasToken"),
+            "google": {
+                "clientId": s.get("google", "clientId").cloned().unwrap_or(Value::Null),
+                "hasClientSecret": s.truthy("google", "clientSecret"),
+                "connected": s.google_ready(),
+                "email": s.get("google", "email").cloned().unwrap_or(Value::Null),
+            },
+            // The feed URL is a secret — clients only learn whether one is set.
+            "calendar": {
+                "configured": s.truthy("calendar", "feedUrl"),
+                "lastSyncAt": s.get("calendar", "lastSyncAt").cloned().unwrap_or(Value::Null),
+            },
+        }),
+    ))
+}
+
+fn settings_post(state: &AppState, req: &Request) -> ApiResult<Response> {
+    let b = read_body(req);
+    let section = field(&b, "section").and_then(Value::as_str).unwrap_or("");
+    if !["smtp", "imap", "matrix", "google", "calendar"].contains(&section) {
+        return Ok(err_resp(400, "unknown settings section"));
+    }
+    // const vals = b.values || {}; keep existing secrets on "__KEEP__".
+    let mut vals = match field(&b, "values") {
+        Some(v) if js_truthy(Some(v)) => v.clone(),
+        _ => json!({}),
+    };
+    let keep_key = match section {
+        "smtp" | "imap" => Some("pass"),
+        "matrix" => Some("token"),
+        "google" => Some("clientSecret"),
+        "calendar" => Some("feedUrl"),
+        _ => None,
+    };
+    if let (Some(key), Value::Object(obj)) = (keep_key, &mut vals) {
+        if obj.get(key).and_then(Value::as_str) == Some("__KEEP__") {
+            obj.remove(key);
+        }
+    }
+    {
+        let mut s = state.settings.write().expect("settings lock");
+        s.merge_section(section, &vals);
+        s.save(&state.config_path())?;
+    }
+    if section == "imap" {
+        // Harvests came from the old mailbox.
+        *state.sent_cache.lock().expect("sent cache lock") = None;
+        *state.sms_cache.lock().expect("sms cache lock") = None;
+    }
+    Ok(json_resp(200, json!({ "ok": true })))
+}
+
+/// A googleToken()/Google failure: plain Errors carry no status (the
+/// TS atErr 500s them; the contacts route reads `.status`).
+struct GoogleFail {
+    status: Option<i64>,
+    message: String,
+}
+
+impl From<crate::google::GoogleError> for GoogleFail {
+    fn from(e: crate::google::GoogleError) -> GoogleFail {
+        GoogleFail {
+            status: Some(e.status),
+            message: e.message,
+        }
+    }
+}
+
+/// `googleToken()`: a live access token, refreshing (and persisting)
+/// when expired. Settings are re-read under the write lock after a
+/// refresh so a concurrent settings POST is not clobbered.
+fn google_token(state: &AppState) -> Result<String, GoogleFail> {
+    let g = crate::google::GoogleSettings::from_settings(&settings(state));
+    if g.client_id.is_empty() || g.client_secret.is_empty() {
+        return Err(GoogleFail {
+            status: None,
+            message: "Add your Google OAuth client in Settings first.".to_string(),
+        });
+    }
+    if g.refresh_token.is_empty() {
+        return Err(GoogleFail {
+            status: None,
+            message: "Connect Google in Settings first.".to_string(),
+        });
+    }
+    if !g.access_token.is_empty() && g.expires_at > crate::db::now_millis() as f64 + 60000.0 {
+        return Ok(g.access_token);
+    }
+    let t = crate::google::refresh_access_token(&g.client_id, &g.client_secret, &g.refresh_token)?;
+    let expires_at = crate::db::now_millis() as f64 + t.expires_in * 1000.0;
+    {
+        let mut s = state.settings.write().expect("settings lock");
+        s.set("google", "accessToken", json!(t.access_token));
+        s.set("google", "expiresAt", json!(expires_at));
+        s.save(&state.config_path()).map_err(|e| GoogleFail {
+            status: None,
+            message: e.to_string(),
+        })?;
+    }
+    Ok(t.access_token)
+}
+
+fn settings_test(state: &AppState, req: &Request) -> ApiResult<Response> {
+    let b = read_body(req);
+    let service = field(&b, "service").and_then(Value::as_str).unwrap_or("");
+    let s = settings(state);
+    match service {
+        "smtp" => {
+            validate_smtp(&SmtpConfig::from_settings(&s))?;
+            Ok(json_resp(200, json!({ "ok": true })))
+        }
+        "imap" => {
+            validate_imap(&ImapConfig::from_settings(&s))?;
+            Ok(json_resp(200, json!({ "ok": true })))
+        }
+        "matrix" => {
+            let user_id = validate_matrix(&MatrixConfig::from_settings(&s))?;
+            {
+                let mut w = state.settings.write().expect("settings lock");
+                w.set("matrix", "userId", json!(user_id));
+                w.save(&state.config_path())?;
+            }
+            Ok(json_resp(200, json!({ "ok": true, "userId": user_id })))
+        }
+        "google" => {
+            // GoogleError is not an atErr case in the TS: 500 + message.
+            let token = google_token(state).map_err(|e| ApiError::Plain(e.message))?;
+            let email = crate::google::google_account_email(&token)
+                .map_err(|e| ApiError::Plain(e.message))?;
+            {
+                let mut w = state.settings.write().expect("settings lock");
+                w.set("google", "email", json!(email));
+                w.save(&state.config_path())?;
+            }
+            Ok(json_resp(200, json!({ "ok": true, "email": email })))
+        }
+        _ => Ok(err_resp(400, "unknown service")),
+    }
+}
+
+fn matrix_rooms_get(state: &AppState) -> ApiResult<Response> {
+    let rooms = matrix_rooms(&MatrixConfig::from_settings(&settings(state)))?;
+    Ok(json_resp(200, json!({ "rooms": rooms })))
+}
+
+/// `${u.protocol}//${u.host}/api/google/callback` — the server is
+/// plain HTTP, so the protocol is http: and the host is the Host
+/// header Bun built req.url from.
+fn google_redirect_uri(req: &Request) -> String {
+    let host = req.header("host").unwrap_or("localhost");
+    format!("http://{host}/api/google/callback")
+}
+
+fn google_auth_get(state: &AppState, req: &Request) -> ApiResult<Response> {
+    let s = settings(state);
+    let client_id = js_string_or_empty(s.get("google", "clientId"));
+    if client_id.is_empty() {
+        return Ok(err_resp(
+            400,
+            "Add your Google OAuth client ID in Settings first.",
+        ));
+    }
+    Ok(json_resp(
+        200,
+        json!({ "url": crate::google::google_auth_url(&client_id, &google_redirect_uri(req)) }),
+    ))
+}
+
+fn redirect(location: &str) -> Response {
+    // new Response(null, { status: 302, headers: { Location } }) —
+    // no Content-Type, empty body.
+    Response {
+        status: 302,
+        headers: vec![("Location".to_string(), location.to_string())],
+        body: Vec::new(),
+    }
+}
+
+fn google_callback(state: &AppState, req: &Request) -> ApiResult<Response> {
+    let code = req.query_param("code");
+    let denied = req.query_param("error");
+    if denied.as_deref().is_some_and(|d| !d.is_empty())
+        || code.as_deref().is_none_or(|c| c.is_empty())
+    {
+        return Ok(redirect("/?google=denied#/settings"));
+    }
+    let code = code.unwrap_or_default();
+    let g = crate::google::GoogleSettings::from_settings(&settings(state));
+    let outcome = (|| -> Result<(), String> {
+        let t = crate::google::exchange_code(
+            &g.client_id,
+            &g.client_secret,
+            &code,
+            &google_redirect_uri(req),
+        )
+        .map_err(|e| e.message)?;
+        let email = crate::google::google_account_email(&t.access_token).unwrap_or_default();
+        let mut w = state.settings.write().expect("settings lock");
+        w.set("google", "accessToken", json!(t.access_token));
+        if let Some(refresh) = &t.refresh_token {
+            w.set("google", "refreshToken", json!(refresh));
+        }
+        w.set(
+            "google",
+            "expiresAt",
+            json!(crate::db::now_millis() as f64 + t.expires_in * 1000.0),
+        );
+        w.set("google", "email", json!(email));
+        w.save(&state.config_path()).map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+    match outcome {
+        Ok(()) => Ok(redirect("/?google=connected#/settings")),
+        Err(_) => Ok(redirect("/?google=error#/settings")),
+    }
+}
+
+fn google_contacts_get(state: &AppState) -> ApiResult<Response> {
+    let outcome = google_token(state)
+        .and_then(|token| crate::google::list_google_contacts(&token).map_err(GoogleFail::from));
+    match outcome {
+        Ok(contacts) => Ok(json_resp(200, json!({ "contacts": contacts }))),
+        Err(e) => {
+            let st = if e.status == Some(401) || e.status == Some(403) {
+                401
+            } else {
+                502
+            };
+            Ok(json_resp(
+                st,
+                json!({ "error": e.message, "notConnected": st == 401 }),
+            ))
+        }
+    }
+}
+
+/// `handleImportContacts`: picked contacts from Google / sent mail /
+/// recent SMS, deduped by email, GV number, or name.
+fn import_contacts(state: &AppState, req: &Request) -> ApiResult<Response> {
+    let db = db(state)?;
+    let b = read_body(req);
+    let items: Vec<(String, String, String)> = match field(&b, "contacts") {
+        Some(Value::Array(list)) => list
+            .iter()
+            .map(|c| {
+                (
+                    js_trim(&js_string_or_empty(field(c, "name"))).to_string(),
+                    js_trim(&js_string_or_empty(field(c, "email"))).to_lowercase(),
+                    norm_gv_digits(&js_string_or_empty(field(c, "gv_number"))),
+                )
+            })
+            .filter(|(name, email, gv)| !name.is_empty() || !email.is_empty() || !gv.is_empty())
+            .collect(),
+        _ => Vec::new(),
+    };
+    let existing = db.list_contacts()?;
+    let mut have_email: Vec<String> = existing
+        .iter()
+        .map(|c| c.email.to_lowercase())
+        .filter(|e| !e.is_empty())
+        .collect();
+    let mut have_gv: Vec<String> = existing
+        .iter()
+        .map(|c| norm_gv_digits(&c.gv_number))
+        .filter(|d| !d.is_empty())
+        .collect();
+    let mut have_name: Vec<String> = existing.iter().map(|c| c.name.to_lowercase()).collect();
+    let (mut imported, mut skipped) = (0i64, 0i64);
+    for (name, email, gv) in &items {
+        if db.count_active_contacts()? >= MAX_PEOPLE {
+            break;
+        }
+        if (!email.is_empty() && have_email.contains(email))
+            || (!gv.is_empty() && have_gv.contains(gv))
+            || have_name.contains(&name.to_lowercase())
+        {
+            skipped += 1;
+            continue;
+        }
+        let display = if !name.is_empty() {
+            name.clone()
+        } else if !email.is_empty() {
+            email.clone()
+        } else {
+            gv.clone()
+        };
+        let c = db.create_contact(NewContact {
+            name: display.clone(),
+            email: email.clone(),
+            gv_number: gv.clone(),
+            color: pick_color(&display).to_string(),
+            ..Default::default()
+        })?;
+        db.dm_for(&c.id)?;
+        if !email.is_empty() {
+            have_email.push(email.clone());
+        }
+        if !gv.is_empty() {
+            have_gv.push(gv.clone());
+        }
+        have_name.push(c.name.to_lowercase());
+        imported += 1;
+    }
+    Ok(json_resp(
+        200,
+        json!({
+            "imported": imported,
+            "skipped": skipped,
+            "capped": db.count_active_contacts()? >= MAX_PEOPLE,
+        }),
+    ))
+}
+
+fn google_disconnect(state: &AppState) -> ApiResult<Response> {
+    let mut w = state.settings.write().expect("settings lock");
+    w.set("google", "accessToken", json!(""));
+    w.set("google", "refreshToken", json!(""));
+    w.set("google", "expiresAt", json!(0));
+    w.set("google", "email", json!(""));
+    w.save(&state.config_path())?;
+    Ok(json_resp(200, json!({ "ok": true })))
+}
+
+fn recent_sms_get(state: &AppState) -> ApiResult<Response> {
+    let db = db(state)?;
+    let s = settings(state);
+    if !s.imap_ready() {
+        return Ok(err_resp(400, "Add your mail account in Settings first."));
+    }
+    let now = crate::db::now_millis();
+    let fresh = {
+        let cache = state.sms_cache.lock().expect("sms cache lock");
+        cache
+            .as_ref()
+            .filter(|c| now - c.at_ms <= 5 * 60 * 1000)
+            .cloned()
+    };
+    let cache = match fresh {
+        Some(c) => c,
+        None => match harvest_recent_sms(&ImapConfig::from_settings(&s), 14) {
+            Ok(h) => {
+                let c = crate::app::SmsCache {
+                    at_ms: now,
+                    conversations: h
+                        .conversations
+                        .iter()
+                        .map(|c| crate::app::SmsConversation {
+                            number: c.number.clone(),
+                            name: c.name.clone(),
+                            count: c.count,
+                            last_date: c.last_date.clone(),
+                            reply_to: c
+                                .reply_to
+                                .as_ref()
+                                .map(|r| (r.message_id.clone(), r.from.clone(), r.subject.clone())),
+                        })
+                        .collect(),
+                    scanned: h.scanned,
+                };
+                for conv in &h.conversations {
+                    if let Some(r) = &conv.reply_to {
+                        db.kv_set(
+                            &format!("gv:reply:{}", conv.number),
+                            &json!({
+                                "messageId": r.message_id,
+                                "from": r.from,
+                                "subject": r.subject,
+                            })
+                            .to_string(),
+                        )?;
+                    }
+                }
+                *state.sms_cache.lock().expect("sms cache lock") = Some(c.clone());
+                c
+            }
+            Err(e) => {
+                *state.sms_cache.lock().expect("sms cache lock") = None;
+                return Ok(err_resp(502, &e.message));
+            }
+        },
+    };
+    // Cross-reference with existing contacts by GV number (fresh
+    // every request; first contact per number wins).
+    let mut by_gv: Vec<(String, String, String)> = Vec::new();
+    for c in db.list_contacts()? {
+        let d = norm_gv_digits(&c.gv_number);
+        if d.len() == 10 && !by_gv.iter().any(|(n, _, _)| *n == d) {
+            by_gv.push((d, c.id.clone(), c.name.clone()));
+        }
+    }
+    let conversations: Vec<Value> = cache
+        .conversations
+        .iter()
+        .map(|c| {
+            json!({
+                "number": c.number,
+                "name": c.name,
+                "count": c.count,
+                "lastDate": c.last_date,
+                "replyTo": match &c.reply_to {
+                    Some((mid, from, subject)) => json!({
+                        "messageId": mid, "from": from, "subject": subject,
+                    }),
+                    None => Value::Null,
+                },
+                "contact": match by_gv.iter().find(|(n, _, _)| *n == c.number) {
+                    Some((_, id, name)) => json!({ "id": id, "name": name }),
+                    None => Value::Null,
+                },
+            })
+        })
+        .collect();
+    Ok(json_resp(
+        200,
+        json!({ "conversations": conversations, "scanned": cache.scanned }),
+    ))
+}
+
+fn sent_contacts_get(state: &AppState) -> ApiResult<Response> {
+    let s = settings(state);
+    if !s.imap_ready() {
+        return Ok(err_resp(400, "Add your mail account in Settings first."));
+    }
+    let now = crate::db::now_millis();
+    let fresh = {
+        let cache = state.sent_cache.lock().expect("sent cache lock");
+        cache
+            .as_ref()
+            .filter(|c| now - c.at_ms <= 5 * 60 * 1000)
+            .cloned()
+    };
+    let cache = match fresh {
+        Some(c) => c,
+        None => {
+            let self_emails: Vec<String> = [
+                js_string_or_empty(s.get("imap", "user")),
+                js_string_or_empty(s.get("smtp", "from")),
+            ]
+            .into_iter()
+            .filter(|e| !e.is_empty())
+            .collect();
+            match harvest_sent_contacts(&ImapConfig::from_settings(&s), 40, &self_emails) {
+                Ok(contacts) => {
+                    let c = crate::app::SentCache {
+                        at_ms: now,
+                        contacts: contacts
+                            .into_iter()
+                            .map(|c| (c.name, c.email, c.count))
+                            .collect(),
+                    };
+                    *state.sent_cache.lock().expect("sent cache lock") = Some(c.clone());
+                    c
+                }
+                Err(e) => {
+                    *state.sent_cache.lock().expect("sent cache lock") = None;
+                    return Ok(err_resp(502, &e.message));
+                }
+            }
+        }
+    };
+    let contacts: Vec<Value> = cache
+        .contacts
+        .iter()
+        .map(|(name, email, count)| json!({ "name": name, "email": email, "count": count }))
+        .collect();
+    Ok(json_resp(200, json!({ "contacts": contacts })))
+}
+
+// ---------- commitments / decisions / suggestions / nudges (unit 11) ----------
+
+fn q_param(req: &Request) -> String {
+    js_slice(js_trim(&req.query_param("q").unwrap_or_default()), 80)
+}
+
+fn suggestions_get(state: &AppState, conv_id: &str) -> ApiResult<Response> {
+    let db = db(state)?;
+    if db.get_conversation(conv_id)?.is_none() {
+        return Ok(err_resp(404, "not found"));
+    }
+    let suggestions = list_suggestions(db, conv_id).map_err(ApiError::Plain)?;
+    Ok(json_resp(200, json!({ "suggestions": suggestions })))
+}
+
+fn suggestion_action(
+    state: &AppState,
+    req: &Request,
+    sid: &str,
+    action: &str,
+) -> ApiResult<Response> {
+    let db = db(state)?;
+    let outcome = if action == "dismiss" {
+        dismiss_suggestion(db, sid).map(|()| None)
+    } else {
+        let b = read_body(req);
+        let text_field = |key: &str| -> Option<String> {
+            field(&b, key).and_then(Value::as_str).map(str::to_string)
+        };
+        confirm_suggestion(
+            db,
+            sid,
+            &ConfirmOpts {
+                text: text_field("text"),
+                owner: text_field("owner"),
+                due_date: text_field("due_date"),
+                due_time: text_field("due_time"),
+                participants: match field(&b, "participants") {
+                    Some(Value::Array(items)) => Some(items.iter().map(js_string).collect()),
+                    _ => None,
+                },
+                decided_at: text_field("decided_at"),
+            },
+        )
+        .map(Some)
+    };
+    match outcome {
+        Ok(None) => Ok(json_resp(200, json!({ "ok": true }))),
+        Ok(Some(rec)) => Ok(json_resp(
+            201,
+            json!({ "ok": true, "record": serde_json::to_value(rec).unwrap_or(Value::Null) }),
+        )),
+        Err(e) => {
+            let status = if e.contains("not found") { 404 } else { 400 };
+            Ok(err_resp(status, &e))
+        }
+    }
+}
+
+fn nudge_action(state: &AppState, req: &Request, key: &str, action: &str) -> ApiResult<Response> {
+    let db = db(state)?;
+    let outcome = if action == "snooze" {
+        let b = read_body(req);
+        let days = field(&b, "days").map(js_number).unwrap_or(f64::NAN);
+        snooze_nudge(db, key, days)
+    } else {
+        dismiss_nudge(db, key)
+    };
+    match outcome {
+        Ok(row) => Ok(json_resp(
+            200,
+            json!({ "ok": true, "state": serde_json::to_value(row).unwrap_or(Value::Null) }),
+        )),
+        Err(e) => {
+            let status = if e == "not found" { 404 } else { 400 };
+            Ok(err_resp(status, &e))
+        }
+    }
+}
+
+fn export_response(body: Vec<u8>, content_type: &str, filename: &str) -> Response {
+    Response::new(200, content_type, body).header(
+        "Content-Disposition",
+        &format!("attachment; filename=\"{filename}\""),
+    )
+}
+
+fn commitments_export(state: &AppState, req: &Request) -> ApiResult<Response> {
+    let db = db(state)?;
+    let format = req.query_param("format").unwrap_or_default();
+    if format == "csv" {
+        let csv = export_csv(db, "commitments").map_err(ApiError::Plain)?;
+        return Ok(export_response(
+            csv.into_bytes(),
+            "text/csv",
+            "relay-commitments.csv",
+        ));
+    }
+    let exported = export_json(db).map_err(ApiError::Plain)?;
+    let text = serde_json::to_string_pretty(&exported).unwrap_or_else(|_| "{}".to_string());
+    Ok(export_response(
+        text.into_bytes(),
+        "application/json",
+        "relay-commitments.json",
+    ))
+}
+
+fn decisions_export(state: &AppState, req: &Request) -> ApiResult<Response> {
+    let db = db(state)?;
+    let format = req.query_param("format").unwrap_or_default();
+    if format == "csv" {
+        let csv = export_csv(db, "decisions").map_err(ApiError::Plain)?;
+        return Ok(export_response(
+            csv.into_bytes(),
+            "text/csv",
+            "relay-decisions.csv",
+        ));
+    }
+    let exported = export_json(db).map_err(ApiError::Plain)?;
+    let text = serde_json::to_string_pretty(&json!({
+        "exported_at": crate::db::now_iso(),
+        "decisions": exported.decisions,
+    }))
+    .unwrap_or_else(|_| "{}".to_string());
+    Ok(export_response(
+        text.into_bytes(),
+        "application/json",
+        "relay-decisions.json",
+    ))
+}
+
+fn commitment_nudge(state: &AppState, id: &str) -> ApiResult<Response> {
+    let db = db(state)?;
+    match record_nudge(db, id).map_err(ApiError::Plain)? {
+        Some(rec) => Ok(json_resp(
+            200,
+            json!({ "commitment": serde_json::to_value(rec).unwrap_or(Value::Null) }),
+        )),
+        None => Ok(err_resp(404, "not found")),
+    }
+}
+
+fn commitment_patch(state: &AppState, req: &Request, id: &str) -> ApiResult<Response> {
+    let db = db(state)?;
+    let b = read_body(req);
+    let patch_field = |key: &str| -> Option<String> {
+        if has_field(&b, key) {
+            Some(
+                field(&b, key)
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+            )
+        } else {
+            None
+        }
+    };
+    let patch = CommitmentPatch {
+        text: patch_field("text"),
+        owner: patch_field("owner"),
+        due_date: patch_field("due_date"),
+        due_time: patch_field("due_time"),
+        status: patch_field("status"),
+    };
+    match patch_commitment(db, id, &patch) {
+        Ok(Some(rec)) => Ok(json_resp(
+            200,
+            json!({ "commitment": serde_json::to_value(rec).unwrap_or(Value::Null) }),
+        )),
+        Ok(None) => Ok(err_resp(404, "not found")),
+        Err(e) => Ok(err_resp(400, &e)),
+    }
+}
+
+fn decision_patch(state: &AppState, req: &Request, id: &str) -> ApiResult<Response> {
+    let db = db(state)?;
+    let b = read_body(req);
+    let patch = DecisionPatch {
+        text: if has_field(&b, "text") {
+            Some(str_nullish(&b, "text"))
+        } else {
+            None
+        },
+        participants: match field(&b, "participants") {
+            Some(Value::Array(items)) if has_field(&b, "participants") => {
+                Some(items.iter().map(js_string).collect())
+            }
+            _ => None,
+        },
+        decided_at: if has_field(&b, "decided_at") {
+            Some(str_nullish(&b, "decided_at"))
+        } else {
+            None
+        },
+    };
+    match patch_decision(db, id, &patch) {
+        Ok(Some(rec)) => Ok(json_resp(
+            200,
+            json!({ "decision": serde_json::to_value(rec).unwrap_or(Value::Null) }),
+        )),
+        Ok(None) => Ok(err_resp(404, "not found")),
+        Err(e) => Ok(err_resp(400, &e)),
+    }
+}
+
+fn conv_commitments_get(state: &AppState, req: &Request, conv_id: &str) -> ApiResult<Response> {
+    let db = db(state)?;
+    let status = req.query_param("status").unwrap_or_default();
+    let commitments =
+        list_commitments(db, conv_id, &q_param(req), &status).map_err(ApiError::Plain)?;
+    Ok(json_resp(200, json!({ "commitments": commitments })))
+}
+
+fn conv_commitments_post(state: &AppState, req: &Request, conv_id: &str) -> ApiResult<Response> {
+    let db = db(state)?;
+    let b = read_body(req);
+    let text_field = |key: &str| -> Option<String> {
+        field(&b, key).and_then(Value::as_str).map(str::to_string)
+    };
+    let outcome = create_commitment(
+        db,
+        &NewCommitment {
+            conversation_id: conv_id.to_string(),
+            message_id: Some(text_field("message_id").unwrap_or_default()),
+            text: str_or_empty(&b, "text"),
+            owner: Some(text_field("owner").unwrap_or_else(|| "me".to_string())),
+            due_date: Some(text_field("due_date").unwrap_or_default()),
+            due_time: Some(text_field("due_time").unwrap_or_default()),
+            source: Some("manual".to_string()),
+        },
+    );
+    match outcome {
+        Ok(rec) => {
+            // Manual marking teaches the loop (best-effort).
+            let _ = teach_from_manual(db, &rec.text, "commitment", conv_id);
+            Ok(json_resp(
+                201,
+                json!({ "commitment": serde_json::to_value(rec).unwrap_or(Value::Null) }),
+            ))
+        }
+        Err(e) => Ok(err_resp(400, &e)),
+    }
+}
+
+fn conv_decisions_get(state: &AppState, req: &Request, conv_id: &str) -> ApiResult<Response> {
+    let db = db(state)?;
+    let decisions = list_decisions(db, conv_id, &q_param(req)).map_err(ApiError::Plain)?;
+    Ok(json_resp(200, json!({ "decisions": decisions })))
+}
+
+fn conv_decisions_post(state: &AppState, req: &Request, conv_id: &str) -> ApiResult<Response> {
+    let db = db(state)?;
+    let b = read_body(req);
+    let text_field = |key: &str| -> Option<String> {
+        field(&b, key).and_then(Value::as_str).map(str::to_string)
+    };
+    let outcome = create_decision(
+        db,
+        &NewDecision {
+            conversation_id: conv_id.to_string(),
+            message_id: Some(text_field("message_id").unwrap_or_default()),
+            text: str_or_empty(&b, "text"),
+            participants: match field(&b, "participants") {
+                Some(Value::Array(items)) => Some(items.iter().map(js_string).collect()),
+                _ => None,
+            },
+            decided_at: text_field("decided_at"),
+            source: Some("manual".to_string()),
+        },
+    );
+    match outcome {
+        Ok(rec) => {
+            let _ = teach_from_manual(db, &rec.text, "decision", conv_id);
+            Ok(json_resp(
+                201,
+                json!({ "decision": serde_json::to_value(rec).unwrap_or(Value::Null) }),
+            ))
+        }
+        Err(e) => Ok(err_resp(400, &e)),
+    }
+}
+
+// ---------- poll loops (unit 11) ----------
+
+/// `ingestCalendarAttachments`: record one appointment per .ics event
+/// on a message (deduped by UID).
+fn ingest_calendar_attachments(
+    state: &AppState,
+    message_id: &str,
+    conv_id: &str,
+    direction: &str,
+) -> ApiResult<()> {
+    let db = db(state)?;
+    let atts: Vec<_> = db
+        .list_attachments_for_messages(&[message_id.to_string()])?
+        .into_iter()
+        .filter(|a| a.mime == "text/calendar" || a.filename.to_lowercase().ends_with(".ics"))
+        .collect();
+    for a in atts {
+        let Ok(bytes) = fs::read(attachment_path(state, &a.id)) else {
+            continue;
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        for ev in parse_ics(&text) {
+            if ev.uid.is_empty() || db.get_appointment_by_uid(&ev.uid)?.is_some() {
+                continue;
+            }
+            db.insert_appointment(NewAppointment {
+                conversation_id: conv_id.to_string(),
+                message_id: Some(message_id.to_string()),
+                uid: Some(ev.uid),
+                title: ev.summary,
+                starts_at: ev.dtstart,
+                ends_at: ev.dtend,
+                location: Some(ev.location),
+                description: Some(ev.description),
+                organizer: Some(ev.organizer),
+                status: Some(
+                    if direction == "in" {
+                        "received"
+                    } else {
+                        "sent"
+                    }
+                    .to_string(),
+                ),
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// `conversationForContacts`: the DM for one contact, else the group
+/// whose members match exactly — created on the spot (capped) unless
+/// `create` is false, which reports None for a would-be new group.
+fn conversation_for_contacts(
+    db: &Db,
+    ids: &[String],
+    create: bool,
+) -> ApiResult<Option<Conversation>> {
+    let mut unique: Vec<String> = Vec::new();
+    for id in ids {
+        if !unique.contains(id) {
+            unique.push(id.clone());
+        }
+    }
+    if unique.len() == 1 {
+        return Ok(Some(db.dm_for(&unique[0])?));
+    }
+    let mut want = unique.clone();
+    want.sort();
+    let want = want.join(",");
+    for item in db.list_conversations(true)? {
+        let conv = item.conversation;
+        if conv.is_group == 0 {
+            continue;
+        }
+        let mut have: Vec<String> = db
+            .conversation_members(&conv.id)?
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        have.sort();
+        if have.join(",") == want {
+            return Ok(Some(conv));
+        }
+    }
+    if !create {
+        return Ok(None);
+    }
+    // No matching group yet: create it, capped at the group size
+    // limit so a huge thread never drops the mail entirely.
+    let capped = &unique[..unique.len().min((MAX_PEOPLE - 1) as usize)];
+    let mut members = Vec::new();
+    for id in capped {
+        if let Some(c) = db.get_contact(id)? {
+            members.push(c);
+        }
+    }
+    if members.len() < 2 {
+        return Ok(Some(db.dm_for(&unique[0])?));
+    }
+    let name = if members.len() == 2 {
+        format!("{} & {}", members[0].name, members[1].name)
+    } else {
+        members
+            .iter()
+            .map(|m| m.name.clone())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let member_ids: Vec<String> = members.iter().map(|m| m.id.clone()).collect();
+    Ok(Some(db.create_group(&name, &member_ids, "")?))
+}
+
+/// `selfEmailSet`: our own addresses, never thread participants.
+fn self_email_set(s: &Settings) -> Vec<String> {
+    [
+        js_string_or_empty(s.get("imap", "user")),
+        js_string_or_empty(s.get("smtp", "from")),
+    ]
+    .into_iter()
+    .filter(|e| !e.is_empty())
+    .map(|e| e.to_lowercase())
+    .collect()
+}
+
+/// `participantContactIds`: tracked contacts on an inbound email
+/// (sender + to/cc), excluding ourselves, in first-seen order.
+fn participant_contact_ids(
+    s: &Settings,
+    m: &UnseenMail,
+    by_email: &[(String, Contact)],
+) -> Vec<String> {
+    let self_set = self_email_set(s);
+    let mut ids: Vec<String> = Vec::new();
+    for raw in std::iter::once(&m.from).chain(m.to.iter()) {
+        let email = extract_email(raw);
+        if email.is_empty() || self_set.contains(&email) {
+            continue;
+        }
+        if let Some((_, c)) = by_email.iter().find(|(e, _)| *e == email) {
+            if !ids.contains(&c.id) {
+                ids.push(c.id.clone());
+            }
+        }
+    }
+    ids
+}
+
+fn by_email_map(contacts: &[Contact]) -> Vec<(String, Contact)> {
+    // Map construction: a later contact with the same email wins.
+    let mut out: Vec<(String, Contact)> = Vec::new();
+    for c in contacts.iter().filter(|c| !c.email.is_empty()) {
+        let key = c.email.to_lowercase();
+        if let Some(slot) = out.iter_mut().find(|(e, _)| *e == key) {
+            slot.1 = c.clone();
+        } else {
+            out.push((key, c.clone()));
+        }
+    }
+    out
+}
+
+fn mail_attachments_to_mail(files: &[crate::imap::InboundAttachment]) -> Vec<MailAttachment> {
+    files
+        .iter()
+        .map(|f| MailAttachment {
+            filename: f.filename.clone(),
+            mime: f.mime.clone(),
+            data: f.data.clone(),
+        })
+        .collect()
+}
+
+/// `pollMail`: sweeps, unseen INBOX import (email/SMS/missed-call/
+/// Greenroom), inbound attachments + .ics ingest, sent-mail sync,
+/// suggestion sweep. Errors land in lastPoll.mailError, never throw.
+pub fn poll_mail(state: &AppState) {
+    let Some(db) = state.db.as_deref() else {
+        return;
+    };
+    // Silent 24h auto-drop for unresponded invites + Greenroom expiry;
+    // both run regardless of mail configuration.
+    let _ = db.sweep_stale_appointments(None);
+    let _ = db.sweep_staged_contacts(crate::db::now_millis());
+    let s = settings(state);
+    if !s.imap_ready() {
+        return;
+    }
+    match poll_mail_inner(state, db, &s, &ImapConfig::from_settings(&s)) {
+        Ok(()) => {
+            let mut last = state.last_poll.lock().expect("last_poll lock");
+            last.mail = Some(crate::db::now_iso());
+            last.mail_error = None;
+            drop(last);
+            // Sent-mail sync + suggestion sweep ride the same cadence;
+            // failures are logged, never break the poll.
+            if let Err(e) = poll_sent_mail(state, db, &ImapConfig::from_settings(&s)) {
+                eprintln!("sent-mail poll failed: {}", message_of(&e));
+            }
+            if let Err(e) = sweep_expired_suggestions(db) {
+                eprintln!("suggestion sweep failed: {e}");
+            }
+        }
+        Err(e) => {
+            state.last_poll.lock().expect("last_poll lock").mail_error = Some(message_of(&e));
+        }
+    }
+}
+
+fn poll_mail_inner(state: &AppState, db: &Db, s: &Settings, cfg: &ImapConfig) -> ApiResult<()> {
+    let mails = fetch_unseen(cfg, 50, "INBOX", 4000)?;
+    let contacts = db.list_contacts()?;
+    let by_email = by_email_map(&contacts);
+    // byGv: later contacts win the Map slot, like byEmail.
+    let mut by_gv: Vec<(String, Contact)> = Vec::new();
+    for c in &contacts {
+        let d = norm_gv_digits(&c.gv_number);
+        if d.len() != 10 {
+            continue;
+        }
+        if let Some(slot) = by_gv.iter_mut().find(|(n, _)| *n == d) {
+            slot.1 = c.clone();
+        } else {
+            by_gv.push((d, c.clone()));
+        }
+    }
+    let mut inbound_files: Vec<(String, String, String)> = Vec::new();
+    for m in &mails {
+        let ext_id = format!("mail:{}", m.uid);
+        if db.has_external_id(&ext_id)? {
+            continue;
+        }
+        // Google Voice missed-call alerts become a 📞 message in the
+        // caller's conversation instead of an email thread.
+        if let Some(missed) = parse_missed_call(&m.from, &m.subject, &m.body) {
+            let caller = by_gv
+                .iter()
+                .find(|(d, _)| *d == missed.digits)
+                .map(|(_, c)| c.clone());
+            let conv_id = match caller {
+                Some(caller) => db.dm_for(&caller.id)?.id,
+                None => {
+                    // Greenroom: a missed call from a staged number
+                    // still counts as a reply.
+                    let Some(st) = db.find_staged_by_gv(&missed.digits)? else {
+                        continue; // not from someone we track
+                    };
+                    db.mark_staged_replied(&st.id)?;
+                    db.staged_dm_for(&st.id)?.id
+                }
+            };
+            insert_tracked(
+                db,
+                NewMessage {
+                    conversation_id: conv_id,
+                    channel: "sms".to_string(),
+                    direction: "in".to_string(),
+                    body: format!("📞 Missed call from {}", missed.name),
+                    external_id: ext_id,
+                    message_id: Some(m.message_id.clone()),
+                    ..Default::default()
+                },
+            )?;
+            continue;
+        }
+        let gv_num = gv_number_from(&m.from, &m.subject, &m.return_path);
+        let contact: Option<Contact>;
+        let mut channel = "email";
+        let mut body = m.body.clone();
+        let mut subject = m.subject.clone();
+        if !gv_num.is_empty() {
+            if !m.message_id.is_empty() && !m.from.is_empty() {
+                db.kv_set(
+                    &format!("gv:reply:{gv_num}"),
+                    &json!({
+                        "messageId": m.message_id,
+                        "from": m.from,
+                        "subject": m.subject,
+                    })
+                    .to_string(),
+                )?;
+            }
+            contact = by_gv
+                .iter()
+                .find(|(d, _)| *d == gv_num)
+                .map(|(_, c)| c.clone());
+            channel = "sms";
+            subject = String::new();
+            body = strip_gv_footer(&body);
+            if body.is_empty() {
+                body = "(empty SMS)".to_string();
+            }
+        } else {
+            // TS also resolves the sender contact here; the email
+            // branch routes by participant ids instead.
+            contact = None;
+            body = strip_email_quotes(&body);
+        }
+        // Email threads live in exactly one conversation: several
+        // tracked contacts (sender + to/cc) go to their group.
+        let conv = if channel == "sms" {
+            match contact {
+                Some(c) => db.dm_for(&c.id)?,
+                None => {
+                    let Some(st) = db.find_staged_by_gv(&gv_num)? else {
+                        continue; // not from someone we track
+                    };
+                    db.mark_staged_replied(&st.id)?;
+                    db.staged_dm_for(&st.id)?
+                }
+            }
+        } else {
+            let ids = participant_contact_ids(s, m, &by_email);
+            if ids.is_empty() {
+                let Some(st) = db.find_staged_by_email(&extract_email(&m.from))? else {
+                    continue; // nobody we track
+                };
+                db.mark_staged_replied(&st.id)?;
+                db.staged_dm_for(&st.id)?
+            } else {
+                conversation_for_contacts(db, &ids, true)?
+                    .expect("create=true always yields a conversation")
+            }
+        };
+        let msg = insert_tracked(
+            db,
+            NewMessage {
+                conversation_id: conv.id.clone(),
+                channel: channel.to_string(),
+                direction: "in".to_string(),
+                body,
+                subject,
+                external_id: ext_id,
+                message_id: Some(m.message_id.clone()),
+                ..Default::default()
+            },
+        )?;
+        // Inbound email attachments ride along (GV forwards are SMS).
+        if channel == "email" {
+            inbound_files.push((m.uid.clone(), msg.id, conv.id));
+        }
+    }
+    if !inbound_files.is_empty() {
+        let uids: Vec<String> = inbound_files.iter().map(|(u, _, _)| u.clone()).collect();
+        match fetch_mail_attachments(cfg, &uids, "INBOX") {
+            Ok(att_map) => {
+                for (uid, message_id, conv_id) in &inbound_files {
+                    let files = att_map
+                        .iter()
+                        .find(|(u, _)| u == uid)
+                        .map(|(_, f)| f.as_slice())
+                        .unwrap_or(&[]);
+                    // Idempotent: a reprocessed message never duplicates files.
+                    if !files.is_empty()
+                        && db
+                            .list_attachments_for_messages(std::slice::from_ref(message_id))?
+                            .is_empty()
+                    {
+                        if let Err(e) = save_message_attachments(
+                            state,
+                            message_id,
+                            &mail_attachments_to_mail(files),
+                        ) {
+                            eprintln!("inbound attachment fetch failed: {}", message_of(&e));
+                            break;
+                        }
+                    }
+                    if let Err(e) = ingest_calendar_attachments(state, message_id, conv_id, "in") {
+                        eprintln!("inbound attachment fetch failed: {}", message_of(&e));
+                        break;
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("inbound attachment fetch failed: {}", e.message);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `pollNotesFolder`: harvest the IMAP notes folder into notes_mail
+/// for Abba. A missing folder / unconfigured IMAP skips quietly.
+pub fn poll_notes_folder(state: &AppState) {
+    let Some(db) = state.db.as_deref() else {
+        return;
+    };
+    let s = settings(state);
+    if !s.imap_ready() {
+        return;
+    }
+    let folder = {
+        let f = js_string_or_empty(s.get("imap", "notes_folder"));
+        let f = if f.is_empty() { "Notes".to_string() } else { f };
+        let f = js_trim(&f).to_string();
+        if f.is_empty() {
+            "Notes".to_string()
+        } else {
+            f
+        }
+    };
+    poll_notes_folder_inner(db, &ImapConfig::from_settings(&s), &folder);
+}
+
+fn poll_notes_folder_inner(db: &Db, cfg: &ImapConfig, folder: &str) {
+    let Ok(mails) = fetch_unseen(cfg, 50, folder, 8000) else {
+        return; // folder missing, server hiccup — next interval
+    };
+    for m in &mails {
+        match db.has_notes_mail_uid(&m.uid) {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(_) => continue,
+        }
+        let body = {
+            let b = strip_email_quotes(&m.body);
+            if b.is_empty() {
+                "(empty note)".to_string()
+            } else {
+                b
+            }
+        };
+        let date_iso = match crate::tz::parse_iso_millis(&m.date_time) {
+            Some(ms) if !m.date_time.is_empty() => crate::db::iso_from_millis(ms),
+            _ => crate::db::now_iso(),
+        };
+        let _ = db.insert_notes_mail(
+            &m.uid,
+            Some(&m.message_id),
+            Some(if m.subject.is_empty() {
+                "(no subject)"
+            } else {
+                &m.subject
+            }),
+            Some(&body),
+            Some(&m.from),
+            &date_iso,
+        );
+    }
+}
+
+/// `normSubject`: lowercase, strip one Re:/Fwd: prefix, trim.
+fn norm_subject(s: &str) -> String {
+    let lower = s.to_lowercase();
+    for prefix in ["re:", "fwd:", "fw:"] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            return js_trim(rest).to_string();
+        }
+    }
+    js_trim(&lower).to_string()
+}
+
+/// `findSentDuplicate`: a Relay-composed outbound email stored before
+/// Message-IDs were recorded, matched fuzzily (conversation, subject,
+/// ±15 minutes, attachment filename set).
+fn find_sent_duplicate(
+    db: &Db,
+    conv_id: &str,
+    subject: &str,
+    date_iso: &str,
+    filenames: &[String],
+) -> ApiResult<Option<Message>> {
+    let Some(t) = crate::tz::parse_iso_millis(date_iso) else {
+        return Ok(None);
+    };
+    let want_subj = norm_subject(subject);
+    let mut want_files = filenames.to_vec();
+    want_files.sort();
+    let want_files = want_files.join("\0");
+    let cands: Vec<Message> = db.with_conn(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT id, conversation_id, channel, direction, body, subject, \
+                    external_id, message_id, participants, status, created_at \
+             FROM messages WHERE conversation_id = ? AND direction = 'out' \
+               AND channel = 'email' AND (message_id IS NULL OR message_id = '') \
+             ORDER BY created_at DESC LIMIT 200",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![conv_id], |row| {
+            Ok(Message {
+                id: row.get(0)?,
+                conversation_id: row.get(1)?,
+                channel: row.get(2)?,
+                direction: row.get(3)?,
+                body: row.get(4)?,
+                subject: row.get(5)?,
+                external_id: row.get(6)?,
+                message_id: row.get(7)?,
+                participants: row.get(8)?,
+                status: row.get(9)?,
+                created_at: row.get(10)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    })?;
+    for c in cands {
+        let Some(ct) = crate::tz::parse_iso_millis(&c.created_at) else {
+            continue;
+        };
+        if (ct - t).abs() > 15 * 60_000 {
+            continue;
+        }
+        if norm_subject(&c.subject) != want_subj {
+            continue;
+        }
+        let mut have_files: Vec<String> = db
+            .list_attachments_for_messages(std::slice::from_ref(&c.id))?
+            .into_iter()
+            .map(|a| a.filename)
+            .collect();
+        have_files.sort();
+        if have_files.join("\0") != want_files {
+            continue;
+        }
+        return Ok(Some(c));
+    }
+    Ok(None)
+}
+
+fn import_sent_item(
+    state: &AppState,
+    db: &Db,
+    cfg: &ImapConfig,
+    mailbox: &str,
+    item: &SentMailItem,
+    by_email: &[(String, Contact)],
+    self_emails: &[String],
+) -> ApiResult<()> {
+    // Exact dedupe: already imported, or composed inside Relay.
+    if !item.message_id.is_empty() {
+        let exists: bool = db.with_conn(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT 1 FROM messages WHERE message_id = ? LIMIT 1",
+                    rusqlite::params![item.message_id],
+                    |_| Ok(()),
+                )
+                .map(|()| true)
+                .unwrap_or(false))
+        })?;
+        if exists {
+            return Ok(());
+        }
+    }
+    let ext_id = format!("sentmail:{mailbox}:{}", item.uid);
+    if db.has_external_id(&ext_id)? {
+        return Ok(());
+    }
+    let mut seen: Vec<String> = Vec::new();
+    let mut recipients: Vec<Contact> = Vec::new();
+    for raw in &item.to {
+        let email = extract_email(raw);
+        if email.is_empty() || self_emails.contains(&email) || seen.contains(&email) {
+            continue;
+        }
+        seen.push(email.clone());
+        if !parse_gv_number(&email).is_empty() {
+            continue; // SMS sends are already recorded by the composer
+        }
+        if let Some((_, c)) = by_email.iter().find(|(e, _)| *e == email) {
+            recipients.push(c.clone());
+        }
+    }
+    if recipients.is_empty() {
+        return Ok(()); // nobody we track
+    }
+    let recipient_ids: Vec<String> = recipients.iter().map(|c| c.id.clone()).collect();
+    let conv = conversation_for_contacts(db, &recipient_ids, true)?
+        .expect("create=true always yields a conversation");
+    // Attachments first, so the fuzzy duplicate check can compare
+    // filename sets.
+    let mut files: Vec<crate::imap::InboundAttachment> = Vec::new();
+    match fetch_mail_attachments(cfg, std::slice::from_ref(&item.uid), mailbox) {
+        Ok(att_map) => {
+            if let Some((_, f)) = att_map.iter().find(|(u, _)| *u == item.uid) {
+                files = f.clone();
+            }
+        }
+        Err(e) => {
+            eprintln!("sent-mail attachment fetch failed: {}", e.message);
+        }
+    }
+    let filenames: Vec<String> = files.iter().map(|f| f.filename.clone()).collect();
+    if let Some(dup) = find_sent_duplicate(db, &conv.id, &item.subject, &item.date, &filenames)? {
+        // Backfill the Message-ID so future polls match exactly.
+        if !item.message_id.is_empty() {
+            db.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE messages SET message_id = ? WHERE id = ?",
+                    rusqlite::params![item.message_id, dup.id],
+                )?;
+                Ok(())
+            })?;
+        }
+        return Ok(());
+    }
+    let msg = insert_tracked(
+        db,
+        NewMessage {
+            conversation_id: conv.id.clone(),
+            channel: "email".to_string(),
+            direction: "out".to_string(),
+            body: if item.body.is_empty() {
+                "(no text)".to_string()
+            } else {
+                item.body.clone()
+            },
+            subject: item.subject.clone(),
+            external_id: ext_id,
+            message_id: Some(item.message_id.clone()),
+            status: "sent".to_string(),
+            created_at: if item.date.is_empty() {
+                None
+            } else {
+                Some(item.date.clone())
+            },
+            ..Default::default()
+        },
+    )?;
+    if !files.is_empty() {
+        save_message_attachments(state, &msg.id, &mail_attachments_to_mail(&files))?;
+    }
+    // Invitations sent from a regular mail app land in the diary too.
+    ingest_calendar_attachments(state, &msg.id, &conv.id, "out")?;
+    Ok(())
+}
+
+/// `pollSentMail`: import mail sent from outside Relay, watermarked
+/// by UID per mailbox; first run backfills 90 days (newest 200).
+fn poll_sent_mail(state: &AppState, db: &Db, cfg: &ImapConfig) -> ApiResult<()> {
+    let prev_box = db.kv_get("imap:sent:box")?;
+    let resume_uid: Option<i64> = if prev_box.is_empty() {
+        None
+    } else {
+        let raw = db.kv_get("imap:sent:lastuid")?;
+        let n = js_number(&Value::String(if raw.is_empty() {
+            String::new()
+        } else {
+            raw
+        }));
+        // Number(kvGet(...) || "") — "" is 0, finite; garbage is NaN.
+        if n.is_finite() {
+            Some(n.trunc() as i64)
+        } else {
+            None
+        }
+    };
+    let result = fetch_sent_mail(
+        cfg,
+        if prev_box.is_empty() {
+            None
+        } else {
+            resume_uid
+        },
+        90,
+        200,
+    )?;
+    let Some(mailbox) = result.mailbox else {
+        return Ok(()); // no Sent folder found
+    };
+    if !result.items.is_empty() {
+        let contacts = db.list_contacts()?;
+        let by_email = by_email_map(&contacts);
+        let self_emails = self_email_set(&settings(state));
+        for item in &result.items {
+            if let Err(e) =
+                import_sent_item(state, db, cfg, &mailbox, item, &by_email, &self_emails)
+            {
+                eprintln!(
+                    "sent-mail import failed for uid {} {}",
+                    item.uid,
+                    message_of(&e)
+                );
+            }
+        }
+    }
+    db.kv_set("imap:sent:box", &mailbox)?;
+    if let Some(max_uid) = result.max_uid {
+        db.kv_set("imap:sent:lastuid", &max_uid.to_string())?;
+    }
+    Ok(())
+}
+
+/// `pollMatrixOnce`: /sync long-poll; the first sync only records the
+/// batch token (history is not imported).
+pub fn poll_matrix_once(state: &AppState) {
+    let Some(db) = state.db.as_deref() else {
+        return;
+    };
+    let s = settings(state);
+    if !s.matrix_ready() {
+        return;
+    }
+    let outcome = (|| -> ApiResult<()> {
+        let since = db.kv_get("matrix_since")?;
+        let first = since.is_empty();
+        let result = matrix_sync(
+            &MatrixConfig::from_settings(&s),
+            if since.is_empty() {
+                None
+            } else {
+                Some(since.as_str())
+            },
+            20000,
+        )?;
+        if !result.next_batch.is_empty() {
+            db.kv_set("matrix_since", &result.next_batch)?;
+        }
+        if !first {
+            let contacts = db.list_contacts()?;
+            // room -> conversation; group rooms overwrite DM rooms.
+            let mut room_to_conv: Vec<(String, String)> = Vec::new();
+            for c in &contacts {
+                if !c.matrix_room_id.is_empty() {
+                    let conv_id = db.dm_for(&c.id)?.id;
+                    if let Some(slot) = room_to_conv
+                        .iter_mut()
+                        .find(|(r, _)| *r == c.matrix_room_id)
+                    {
+                        slot.1 = conv_id;
+                    } else {
+                        room_to_conv.push((c.matrix_room_id.clone(), conv_id));
+                    }
+                }
+            }
+            for item in db.list_conversations(true)? {
+                let conv = item.conversation;
+                if conv.is_group != 0 && !conv.matrix_room_id.is_empty() {
+                    if let Some(slot) = room_to_conv
+                        .iter_mut()
+                        .find(|(r, _)| *r == conv.matrix_room_id)
+                    {
+                        slot.1 = conv.id.clone();
+                    } else {
+                        room_to_conv.push((conv.matrix_room_id.clone(), conv.id.clone()));
+                    }
+                }
+            }
+            for m in &result.messages {
+                let ext_id = format!("matrix:{}", m.event_id);
+                if m.event_id.is_empty() || db.has_external_id(&ext_id)? {
+                    continue;
+                }
+                let Some((_, conv_id)) = room_to_conv.iter().find(|(r, _)| *r == m.room_id) else {
+                    continue; // room we don't track
+                };
+                insert_tracked(
+                    db,
+                    NewMessage {
+                        conversation_id: conv_id.clone(),
+                        channel: "matrix".to_string(),
+                        direction: "in".to_string(),
+                        body: m.body.clone(),
+                        external_id: ext_id,
+                        created_at: Some(crate::db::iso_from_millis(m.ts.trunc() as i64)),
+                        ..Default::default()
+                    },
+                )?;
+            }
+        }
+        Ok(())
+    })();
+    let mut last = state.last_poll.lock().expect("last_poll lock");
+    match outcome {
+        Ok(()) => {
+            last.matrix = Some(crate::db::now_iso());
+            last.matrix_error = None;
+        }
+        Err(e) => {
+            last.matrix_error = Some(message_of(&e));
+        }
+    }
+}
+
+/// `startPollers`: IMAP every 60s (first after 5s), notes every 5min
+/// (first after 30s), Matrix long-poll loop with a 2s breather.
+/// Threads are detached like the TS timers; each poll is internally
+/// error-swallowing (lastPoll / quiet skip), as in the TS.
+pub fn start_pollers(state: std::sync::Arc<AppState>) {
+    {
+        let state = std::sync::Arc::clone(&state);
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            poll_mail(&state);
+            std::thread::sleep(std::time::Duration::from_secs(55));
+        });
+    }
+    {
+        let state = std::sync::Arc::clone(&state);
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            poll_notes_folder(&state);
+            std::thread::sleep(std::time::Duration::from_secs(5 * 60 - 30));
+        });
+    }
+    std::thread::spawn(move || loop {
+        poll_matrix_once(&state);
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    });
+}
+
+/// The boot-time repair sweeps from the top of server.ts (after
+/// openDb + bootSettings, before serving): GV-footer scrub, truncated
+/// body / Message-ID repair over IMAP, quote-strip sweep. All
+/// idempotent; the IMAP repair blocks startup exactly like the TS
+/// top-level await does.
+pub fn boot_sweeps(state: &AppState) {
+    let Some(db) = state.db.as_deref() else {
+        return;
+    };
+    // Scrub GV footer boilerplate out of stored inbound SMS bodies.
+    if let Ok(rows) = db.with_conn(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT id, body FROM messages WHERE channel = 'sms' AND direction = 'in' \
+             AND (body LIKE '%To respond to this text message%' \
+                  OR body LIKE '%YOUR ACCOUNT <https://voice.google.com>%')",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }) {
+        let mut scrubbed = 0;
+        for (id, body) in rows {
+            let clean = strip_gv_footer(&body);
+            if clean != body {
+                let clean = if clean.is_empty() {
+                    "(empty SMS)".to_string()
+                } else {
+                    clean
+                };
+                if db
+                    .with_conn(|conn| {
+                        conn.execute(
+                            "UPDATE messages SET body = ? WHERE id = ?",
+                            rusqlite::params![clean, id],
+                        )?;
+                        Ok(())
+                    })
+                    .is_ok()
+                {
+                    scrubbed += 1;
+                }
+            }
+        }
+        if scrubbed > 0 {
+            println!("scrubbed GV footers from {scrubbed} stored SMS message(s)");
+        }
+    }
+    // Re-fetch full bodies for inbound mail/SMS stored truncated at
+    // the old 280-char snippet cap; backfill Message-IDs.
+    let s = settings(state);
+    if s.imap_ready() {
+        let cfg = ImapConfig::from_settings(&s);
+        if let Ok(rows) = db.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, external_id, channel, message_id, LENGTH(body) AS len \
+                 FROM messages WHERE direction = 'in' AND channel IN ('email', 'sms') \
+                   AND external_id LIKE 'mail:%' \
+                   AND (LENGTH(body) = 280 OR message_id = '')",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                ))
+            })?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            Ok(out)
+        }) {
+            let mut repaired = 0;
+            for (id, external_id, channel, message_id, len) in rows {
+                let uid = external_id.strip_prefix("mail:").unwrap_or("");
+                if uid.is_empty() || !uid.bytes().all(|b| b.is_ascii_digit()) {
+                    continue;
+                }
+                let mut new_body: Option<String> = None;
+                let mut new_mid: Option<String> = None;
+                let mut failed = false;
+                if len == 280 {
+                    match fetch_inbox_body(&cfg, uid, 4000) {
+                        Ok(full) => {
+                            let full = if channel == "sms" {
+                                strip_gv_footer(&full)
+                            } else {
+                                full
+                            };
+                            // JS .length counts UTF-16 units.
+                            if full.encode_utf16().count() > 280 {
+                                new_body = Some(full);
+                            }
+                        }
+                        Err(_) => failed = true,
+                    }
+                }
+                if !failed && message_id.is_empty() {
+                    match fetch_inbox_message_id(&cfg, uid) {
+                        Ok(mid) => {
+                            if !mid.is_empty() {
+                                new_mid = Some(mid);
+                            }
+                        }
+                        Err(_) => failed = true,
+                    }
+                }
+                if failed {
+                    continue; // stale UID — leave the row alone
+                }
+                if new_body.is_some() || new_mid.is_some() {
+                    if db
+                        .with_conn(|conn| {
+                            conn.execute(
+                                "UPDATE messages SET body = COALESCE(?, body), \
+                                        message_id = COALESCE(?, message_id) WHERE id = ?",
+                                rusqlite::params![new_body, new_mid, id],
+                            )?;
+                            Ok(())
+                        })
+                        .is_ok()
+                    {
+                        repaired += 1;
+                    }
+                }
+            }
+            if repaired > 0 {
+                println!("repaired {repaired} truncated email/SMS message(s)");
+            }
+        }
+    }
+    // Strip quoted reply history + signatures from stored inbound mail.
+    if let Ok(rows) = db.with_conn(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT id, body FROM messages WHERE channel = 'email' AND direction = 'in' \
+             AND (body LIKE '% wrote:%' OR body LIKE '%' || char(10) || '>%' \
+                  OR body LIKE '%' || char(10) || '-- %')",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }) {
+        let checked = rows.len();
+        let mut stripped = 0;
+        for (id, body) in rows {
+            let clean = strip_email_quotes(&body);
+            if clean != body
+                && db
+                    .with_conn(|conn| {
+                        conn.execute(
+                            "UPDATE messages SET body = ? WHERE id = ?",
+                            rusqlite::params![clean, id],
+                        )?;
+                        Ok(())
+                    })
+                    .is_ok()
+            {
+                stripped += 1;
+            }
+        }
+        if stripped > 0 {
+            println!("stripped quoted history from {stripped} stored email message(s)");
+        } else if checked > 0 {
+            println!("quote-strip sweep: {checked} stored email(s) checked, none needed stripping");
+        }
+    }
+}
+
+/// `migrateMessageParticipants`: backfill participant ids from server
+/// envelopes, then re-thread multi-contact mail into its group.
+/// Idempotent; dry-run writes nothing and previews would-be groups.
+fn migrate_message_participants(
+    state: &AppState,
+    dry_run: bool,
+    cfg: &ImapConfig,
+) -> ApiResult<Value> {
+    let db = db(state)?;
+    let s = settings(state);
+    let (mut enriched, mut moved, mut unresolved) = (0i64, 0i64, 0i64);
+    let mut groups: Vec<Value> = Vec::new();
+    let mut seen_groups: Vec<String> = Vec::new();
+    let mut note_group = |groups: &mut Vec<Value>, id: &str, name: &str| {
+        let key = if id.is_empty() { name } else { id };
+        if seen_groups.iter().any(|k| k == key) {
+            return;
+        }
+        seen_groups.push(key.to_string());
+        groups.push(json!({ "id": id, "name": name }));
+    };
+    // Dry-run only: message id -> participant ids phase 1 would write.
+    let mut pending: Vec<(String, Vec<String>)> = Vec::new();
+
+    // Phase 1 — backfill from the envelope on the server.
+    let stale: Vec<(String, String)> = db.with_conn(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT id, message_id FROM messages WHERE channel = 'email' \
+               AND (participants = '' OR participants = '[]') AND message_id != ''",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    })?;
+    let scanned = stale.len() as i64;
+    if !stale.is_empty() && s.imap_ready() {
+        let message_ids: Vec<String> = stale.iter().map(|(_, mid)| mid.clone()).collect();
+        let envelopes = lookup_envelopes_by_message_id(cfg, &message_ids)?;
+        let contacts = db.list_contacts()?;
+        let by_email = by_email_map(&contacts);
+        let self_set = self_email_set(&s);
+        for (id, message_id) in &stale {
+            let ids: Vec<String> = match envelopes.iter().find(|(mid, _)| mid == message_id) {
+                Some((_, env)) => {
+                    let mut ids: Vec<String> = Vec::new();
+                    for raw in std::iter::once(&env.from).chain(env.to.iter()) {
+                        let email = extract_email(raw).to_lowercase();
+                        if email.is_empty() || self_set.contains(&email) {
+                            continue;
+                        }
+                        if let Some((_, c)) = by_email.iter().find(|(e, _)| *e == email) {
+                            if !ids.contains(&c.id) {
+                                ids.push(c.id.clone());
+                            }
+                        }
+                    }
+                    ids
+                }
+                None => Vec::new(),
+            };
+            if ids.is_empty() {
+                unresolved += 1;
+                continue;
+            }
+            if dry_run {
+                pending.push((id.clone(), ids));
+            } else {
+                let json_ids = serde_json::to_string(&ids).unwrap_or_else(|_| "[]".to_string());
+                db.with_conn(|conn| {
+                    conn.execute(
+                        "UPDATE messages SET participants = ? WHERE id = ?",
+                        rusqlite::params![json_ids, id],
+                    )?;
+                    Ok(())
+                })?;
+            }
+            enriched += 1;
+        }
+    } else {
+        unresolved = scanned;
+    }
+
+    // Phase 2 — re-thread multi-participant mail sitting in a DM.
+    let rows: Vec<(String, String, String)> = db.with_conn(|conn| {
+        let sql = if dry_run {
+            "SELECT id, conversation_id, participants FROM messages \
+             WHERE channel = 'email' \
+               AND (participants NOT IN ('', '[]') OR message_id != '')"
+        } else {
+            "SELECT id, conversation_id, participants FROM messages \
+             WHERE channel = 'email' AND participants NOT IN ('', '[]')"
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    })?;
+    for (id, conversation_id, participants) in &rows {
+        let mut ids: Vec<String> = serde_json::from_str::<Value>(participants)
+            .ok()
+            .and_then(|v| match v {
+                Value::Array(items) => Some(
+                    items
+                        .iter()
+                        .filter_map(|i| i.as_str().map(str::to_string))
+                        .collect(),
+                ),
+                _ => None,
+            })
+            .unwrap_or_default();
+        if ids.is_empty() && dry_run {
+            if let Some((_, p)) = pending.iter().find(|(mid, _)| mid == id) {
+                ids = p.clone();
+            }
+        }
+        if ids.len() < 2 {
+            continue;
+        }
+        let Some(conv) = db.get_conversation(conversation_id)? else {
+            continue;
+        };
+        if conv.is_group != 0 {
+            continue;
+        }
+        let target = conversation_for_contacts(db, &ids, !dry_run)?;
+        if !dry_run {
+            let Some(target) = target else { continue };
+            if target.id == *conversation_id {
+                continue;
+            }
+            db.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE messages SET conversation_id = ? WHERE id = ?",
+                    rusqlite::params![target.id, id],
+                )?;
+                Ok(())
+            })?;
+            note_group(&mut groups, &target.id, &target.name);
+            moved += 1;
+        } else if let Some(target) = target {
+            if target.id != *conversation_id {
+                note_group(&mut groups, &target.id, &target.name);
+                moved += 1;
+            }
+        } else {
+            // Would create a new group; preview it under its would-be name.
+            let mut members = Vec::new();
+            for cid in &ids {
+                if let Some(c) = db.get_contact(cid)? {
+                    members.push(c);
+                }
+            }
+            if members.len() < 2 {
+                continue;
+            }
+            let name = if members.len() == 2 {
+                format!("{} & {}", members[0].name, members[1].name)
+            } else {
+                members
+                    .iter()
+                    .map(|m| m.name.clone())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            note_group(&mut groups, "new", &format!("{name} (new)"));
+            moved += 1;
+        }
+    }
+    Ok(json!({
+        "scanned": scanned,
+        "enriched": enriched,
+        "moved": moved,
+        "unresolved": unresolved,
+        "groups": groups,
+    }))
+}
+
+fn poll_post(state: &AppState) -> ApiResult<Response> {
+    // Promise.all([pollMail(), pollMatrixOnce()]) — concurrent in the
+    // TS; the Matrix long-poll (20s) must not serialize behind mail.
+    std::thread::scope(|scope| {
+        let mail = scope.spawn(|| poll_mail(state));
+        let matrix = scope.spawn(|| poll_matrix_once(state));
+        let _ = mail.join();
+        let _ = matrix.join();
+    });
+    let last = state.last_poll.lock().expect("last_poll lock").clone();
+    Ok(json_resp(
+        200,
+        json!({
+            "ok": true,
+            "lastPoll": serde_json::to_value(last).unwrap_or(Value::Null),
+        }),
+    ))
+}
+
+fn migrate_participants_post(state: &AppState, req: &Request) -> ApiResult<Response> {
+    let b = read_body(req);
+    let dry_run = js_truthy(field(&b, "dry_run"));
+    let stats =
+        migrate_message_participants(state, dry_run, &ImapConfig::from_settings(&settings(state)))?;
+    let mut out = json!({ "ok": true, "dry_run": dry_run });
+    if let (Value::Object(o), Value::Object(stats)) = (&mut out, stats) {
+        o.extend(stats);
+    }
+    Ok(json_resp(200, out))
+}
+
 // ---------- dispatch ----------
 
 /// Routes I dispatch, in TS order. `None` = no route matched; the
@@ -2737,6 +4874,54 @@ fn route(state: &AppState, req: &Request) -> ApiResult<Option<Response>> {
     // ["", "api", ...] segments; captures are [^/]+ like the TS regexes.
     let seg: Vec<&str> = path.split('/').collect();
     let cap = |i: usize| -> Option<&str> { seg.get(i).copied().filter(|s| !s.is_empty()) };
+
+    // ----- relay feeds / settings / google / harvests (TS order,
+    // before contacts) -----
+    if path == "/api/relay/emails" && method == "GET" {
+        return relay_emails(state, req).map(Some);
+    }
+    if path == "/api/relay/notes-emails" && method == "GET" {
+        return relay_notes_emails(state, req).map(Some);
+    }
+    if path == "/api/settings" && method == "GET" {
+        return settings_get(state).map(Some);
+    }
+    if path == "/api/settings" && method == "POST" {
+        return settings_post(state, req).map(Some);
+    }
+    if path == "/api/settings/test" && method == "POST" {
+        return settings_test(state, req).map(Some);
+    }
+    if path == "/api/matrix/rooms" && method == "GET" {
+        return matrix_rooms_get(state).map(Some);
+    }
+    if path == "/api/google/redirect-uri" && method == "GET" {
+        return Ok(Some(json_resp(
+            200,
+            json!({ "redirect_uri": google_redirect_uri(req) }),
+        )));
+    }
+    if path == "/api/google/auth" && method == "GET" {
+        return google_auth_get(state, req).map(Some);
+    }
+    if path == "/api/google/callback" && method == "GET" {
+        return google_callback(state, req).map(Some);
+    }
+    if path == "/api/google/contacts" && method == "GET" {
+        return google_contacts_get(state).map(Some);
+    }
+    if (path == "/api/import-contacts" || path == "/api/google/import") && method == "POST" {
+        return import_contacts(state, req).map(Some);
+    }
+    if path == "/api/google/disconnect" && method == "POST" {
+        return google_disconnect(state).map(Some);
+    }
+    if path == "/api/recent-sms" && method == "GET" {
+        return recent_sms_get(state).map(Some);
+    }
+    if path == "/api/sent-contacts" && method == "GET" {
+        return sent_contacts_get(state).map(Some);
+    }
 
     // ----- contacts -----
     if path == "/api/contacts" && method == "GET" {
@@ -2931,6 +5116,150 @@ fn route(state: &AppState, req: &Request) -> ApiResult<Option<Response>> {
             let aid = decode_uri_component(raw_aid)?;
             return appointment_rsvp(state, req, &id, &aid).map(Some);
         }
+    }
+
+    // ----- commitments tracker + decision log -----
+    if seg.len() == 5
+        && seg[1] == "api"
+        && seg[2] == "conversations"
+        && seg[4] == "suggestions"
+        && method == "GET"
+    {
+        if let Some(raw_id) = cap(3) {
+            let id = decode_uri_component(raw_id)?;
+            return suggestions_get(state, &id).map(Some);
+        }
+    }
+    if seg.len() == 5
+        && seg[1] == "api"
+        && seg[2] == "suggestions"
+        && ["confirm", "dismiss"].contains(&seg[4])
+        && method == "POST"
+    {
+        if let Some(raw_id) = cap(3) {
+            let id = decode_uri_component(raw_id)?;
+            return suggestion_action(state, req, &id, seg[4]).map(Some);
+        }
+    }
+    if path == "/api/commitments/due" && method == "GET" {
+        let db = db(state)?;
+        let commitments = list_due_commitments(db).map_err(ApiError::Plain)?;
+        return Ok(Some(json_resp(200, json!({ "commitments": commitments }))));
+    }
+    if path == "/api/nudges" && method == "GET" {
+        let db = db(state)?;
+        let nudges = list_nudges(db).map_err(ApiError::Plain)?;
+        return Ok(Some(json_resp(200, json!({ "nudges": nudges }))));
+    }
+    if seg.len() == 5
+        && seg[1] == "api"
+        && seg[2] == "nudges"
+        && ["snooze", "dismiss"].contains(&seg[4])
+        && method == "POST"
+    {
+        if let Some(raw_key) = cap(3) {
+            let key = decode_uri_component(raw_key)?;
+            return nudge_action(state, req, &key, seg[4]).map(Some);
+        }
+    }
+    if path == "/api/commitments/all" && method == "GET" {
+        let db = db(state)?;
+        let include_archived = req.query_param("include_archived").as_deref() == Some("1");
+        let commitments =
+            list_all_commitments(db, &q_param(req), include_archived).map_err(ApiError::Plain)?;
+        return Ok(Some(json_resp(200, json!({ "commitments": commitments }))));
+    }
+    if path == "/api/decisions/all" && method == "GET" {
+        let db = db(state)?;
+        let include_archived = req.query_param("include_archived").as_deref() == Some("1");
+        let decisions =
+            list_all_decisions(db, &q_param(req), include_archived).map_err(ApiError::Plain)?;
+        return Ok(Some(json_resp(200, json!({ "decisions": decisions }))));
+    }
+    if path == "/api/commitments/export" && method == "GET" {
+        return commitments_export(state, req).map(Some);
+    }
+    if path == "/api/decisions/export" && method == "GET" {
+        return decisions_export(state, req).map(Some);
+    }
+    if seg.len() == 5
+        && seg[1] == "api"
+        && seg[2] == "commitments"
+        && seg[4] == "nudge"
+        && method == "POST"
+    {
+        if let Some(raw_id) = cap(3) {
+            let id = decode_uri_component(raw_id)?;
+            return commitment_nudge(state, &id).map(Some);
+        }
+    }
+    if seg.len() == 4 && seg[1] == "api" && seg[2] == "commitments" {
+        if let Some(raw_id) = cap(3) {
+            let id = decode_uri_component(raw_id)?;
+            match method {
+                "PATCH" => return commitment_patch(state, req, &id).map(Some),
+                "DELETE" => {
+                    let db = db(state)?;
+                    if !delete_commitment(db, &id).map_err(ApiError::Plain)? {
+                        return Ok(Some(err_resp(404, "not found")));
+                    }
+                    return Ok(Some(json_resp(200, json!({ "ok": true }))));
+                }
+                _ => {}
+            }
+        }
+    }
+    if seg.len() == 4 && seg[1] == "api" && seg[2] == "decisions" {
+        if let Some(raw_id) = cap(3) {
+            let id = decode_uri_component(raw_id)?;
+            match method {
+                "PATCH" => return decision_patch(state, req, &id).map(Some),
+                "DELETE" => {
+                    let db = db(state)?;
+                    if !delete_decision(db, &id).map_err(ApiError::Plain)? {
+                        return Ok(Some(err_resp(404, "not found")));
+                    }
+                    return Ok(Some(json_resp(200, json!({ "ok": true }))));
+                }
+                _ => {}
+            }
+        }
+    }
+    if seg.len() == 5 && seg[1] == "api" && seg[2] == "conversations" && seg[4] == "commitments" {
+        if let Some(raw_id) = cap(3) {
+            let id = decode_uri_component(raw_id)?;
+            let db = db(state)?;
+            if db.get_conversation(&id)?.is_none() {
+                return Ok(Some(err_resp(404, "not found")));
+            }
+            match method {
+                "GET" => return conv_commitments_get(state, req, &id).map(Some),
+                "POST" => return conv_commitments_post(state, req, &id).map(Some),
+                _ => {}
+            }
+        }
+    }
+    if seg.len() == 5 && seg[1] == "api" && seg[2] == "conversations" && seg[4] == "decisions" {
+        if let Some(raw_id) = cap(3) {
+            let id = decode_uri_component(raw_id)?;
+            let db = db(state)?;
+            if db.get_conversation(&id)?.is_none() {
+                return Ok(Some(err_resp(404, "not found")));
+            }
+            match method {
+                "GET" => return conv_decisions_get(state, req, &id).map(Some),
+                "POST" => return conv_decisions_post(state, req, &id).map(Some),
+                _ => {}
+            }
+        }
+    }
+
+    // ----- manual poll / mail migration -----
+    if path == "/api/poll" && method == "POST" {
+        return poll_post(state).map(Some);
+    }
+    if path == "/api/migrate-participants" && method == "POST" {
+        return migrate_participants_post(state, req).map(Some);
     }
 
     // ----- shared files -----
@@ -4436,6 +6765,1078 @@ mod tests {
             None,
         );
         assert_eq!((st, v["error"].as_str().unwrap()), (404, "file missing"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // ---------- unit 11: routes III + poll loops ----------
+
+    fn call_raw(state: &AppState, method: &str, path: &str, body: Option<Value>) -> Response {
+        let (path, query) = match path.split_once('?') {
+            Some((p, q)) => (p.to_string(), q.to_string()),
+            None => (path.to_string(), String::new()),
+        };
+        let req = Request {
+            method: method.to_string(),
+            path,
+            query,
+            version: (1, 1),
+            headers: vec![
+                ("content-type".to_string(), "application/json".to_string()),
+                ("host".to_string(), "localhost:3006".to_string()),
+            ],
+            body: body.map(|b| b.to_string().into_bytes()).unwrap_or_default(),
+        };
+        crate::app::handle(state, &req)
+    }
+
+    /// HTTP stub answering a sequence of requests, one reply each.
+    fn http_stub_seq(replies: Vec<&'static str>) -> (u16, mpsc::Receiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            for reply in replies {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    return;
+                };
+                sock.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .ok();
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    match sock.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            let text = String::from_utf8_lossy(&buf);
+                            if let Some(p) = text.find("\r\n\r\n") {
+                                let head = &text[..p];
+                                let len: usize = head
+                                    .lines()
+                                    .filter_map(|l| l.split_once(':'))
+                                    .find(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
+                                    .and_then(|(_, v)| v.trim().parse().ok())
+                                    .unwrap_or(0);
+                                if buf.len() >= p + 4 + len {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                let _ = tx.send(String::from_utf8_lossy(&buf).into_owned());
+                let _ = sock.write_all(reply.as_bytes());
+            }
+        });
+        (port, rx)
+    }
+
+    #[test]
+    fn settings_feeds_google_and_import() {
+        let (root, state) = fixture("settings11");
+        let db = state.db.as_deref().unwrap();
+
+        // Settings GET: presence only, secrets never leave.
+        let (st, v) = call(&state, "GET", "/api/settings", None);
+        assert_eq!(st, 200);
+        assert_eq!(v["smtp"]["hasPass"], false);
+        assert!(v["smtp"].get("pass").is_none());
+        assert!(v["matrix"].get("token").is_none());
+        assert_eq!(v["matrix"]["hasToken"], false);
+        assert_eq!(v["google"]["connected"], false);
+        assert_eq!(v["calendar"]["configured"], false);
+        assert!(v["calendar"].get("feedUrl").is_none());
+
+        // POST a section; __KEEP__ preserves the stored secret.
+        let (st, _) = call(
+            &state,
+            "POST",
+            "/api/settings",
+            Some(json!({ "section": "smtp", "values": {
+                "host": "mail.example.com", "from": "me@example.com", "pass": "s3cret"
+            }})),
+        );
+        assert_eq!(st, 200);
+        let (st, v) = call(&state, "GET", "/api/settings", None);
+        assert_eq!(st, 200);
+        assert_eq!(v["smtp"]["hasPass"], true);
+        assert_eq!(v["smtp"]["host"], "mail.example.com");
+        assert!(!v.to_string().contains("s3cret"));
+        let (st, _) = call(
+            &state,
+            "POST",
+            "/api/settings",
+            Some(json!({ "section": "smtp", "values": { "pass": "__KEEP__", "fromName": "Me" } })),
+        );
+        assert_eq!(st, 200);
+        assert_eq!(settings(&state).string("smtp", "pass"), "s3cret");
+        // Persisted to config.json.
+        let saved = fs::read_to_string(state.config_path()).unwrap();
+        assert!(saved.contains("mail.example.com"));
+        // Unknown section.
+        let (st, v) = call(
+            &state,
+            "POST",
+            "/api/settings",
+            Some(json!({ "section": "nope", "values": {} })),
+        );
+        assert_eq!(
+            (st, v["error"].as_str().unwrap()),
+            (400, "unknown settings section")
+        );
+        // Calendar feed URL stays secret; imap POST clears harvest caches.
+        *state.sent_cache.lock().unwrap() = Some(crate::app::SentCache {
+            at_ms: crate::db::now_millis(),
+            contacts: vec![("X".into(), "x@example.com".into(), 1)],
+        });
+        let (st, _) = call(
+            &state,
+            "POST",
+            "/api/settings",
+            Some(json!({ "section": "calendar", "values": { "feedUrl": "https://x/secret.ics" } })),
+        );
+        assert_eq!(st, 200);
+        let (_, v) = call(&state, "GET", "/api/settings", None);
+        assert_eq!(v["calendar"]["configured"], true);
+        assert!(!v.to_string().contains("secret.ics"));
+        let (st, _) = call(
+            &state,
+            "POST",
+            "/api/settings",
+            Some(json!({ "section": "imap", "values": { "user": "me@example.com" } })),
+        );
+        assert_eq!(st, 200);
+        assert!(state.sent_cache.lock().unwrap().is_none());
+
+        // Relay email feed: participants resolve to contacts.
+        let ada = add_contact(&state, "Ada", json!({ "email": "ada@example.com" }));
+        let ada_id = ada["id"].as_str().unwrap().to_string();
+        let conv = conv_of(&state, "Ben", "ben@example.com");
+        let _ = conv;
+        let ada_conv = db.dm_for(&ada_id).unwrap().id;
+        db.insert_message(NewMessage {
+            conversation_id: ada_conv.clone(),
+            channel: "email".into(),
+            direction: "in".into(),
+            body: "hello feed".into(),
+            subject: "Hi".into(),
+            participants: Some(vec![ada_id.clone()]),
+            created_at: Some("2026-12-20T12:00:00.000Z".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        db.insert_message(NewMessage {
+            conversation_id: ada_conv.clone(),
+            channel: "email".into(),
+            direction: "out".into(),
+            body: "reply body".into(),
+            subject: "Re: Hi".into(),
+            participants: Some(vec![ada_id.clone()]),
+            created_at: Some("2026-12-20T13:00:00.000Z".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        // since in unix seconds.
+        let (st, v) = call(
+            &state,
+            "GET",
+            "/api/relay/emails?since=1766236800&limit=10",
+            None,
+        );
+        assert_eq!(st, 200, "{v}");
+        assert_eq!(v["emails"].as_array().unwrap().len(), 2);
+        assert_eq!(v["emails"][0]["from"], "ada@example.com");
+        assert_eq!(v["emails"][0]["from_name"], "Ada");
+        assert_eq!(v["emails"][0]["to"], "me@example.com");
+        assert_eq!(v["emails"][0]["snippet"], "hello feed");
+        assert_eq!(v["emails"][0]["has_attachments"], false);
+        assert_eq!(v["emails"][1]["from"], "me@example.com");
+        assert_eq!(v["emails"][1]["from_name"], "me");
+        assert_eq!(v["emails"][1]["to"], "ada@example.com");
+        // Cursor past both; non-integer limit is the Bun datatype 500.
+        let (_, v) = call(&state, "GET", "/api/relay/emails?since=9999999999", None);
+        assert_eq!(v["emails"].as_array().unwrap().len(), 0);
+        let (st, _) = call(&state, "GET", "/api/relay/emails?limit=2.5", None);
+        assert_eq!(st, 500);
+
+        // Notes feed.
+        db.insert_notes_mail(
+            "31",
+            Some("<n1@example.com>"),
+            Some("Note title"),
+            Some("# markdown"),
+            Some("me@example.com"),
+            "2026-12-20T12:00:00.000Z",
+        )
+        .unwrap();
+        let (st, v) = call(&state, "GET", "/api/relay/notes-emails", None);
+        assert_eq!(st, 200);
+        assert_eq!(v["emails"][0]["subject"], "Note title");
+        assert_eq!(v["emails"][0]["body"], "# markdown");
+        assert_eq!(v["emails"][0]["message_id"], "<n1@example.com>");
+
+        // Google: redirect URI from Host, auth gate, callback denial,
+        // contacts not-connected mapping, disconnect.
+        let resp = call_raw(&state, "GET", "/api/google/redirect-uri", None);
+        let v: Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(
+            v["redirect_uri"],
+            "http://localhost:3006/api/google/callback"
+        );
+        let (st, v) = call(&state, "GET", "/api/google/auth", None);
+        assert_eq!(st, 400);
+        assert!(v["error"].as_str().unwrap().contains("client ID"));
+        set_setting(&state, "google", "clientId", json!("cid-123"));
+        let resp = call_raw(&state, "GET", "/api/google/auth", None);
+        let v: Value = serde_json::from_slice(&resp.body).unwrap();
+        assert!(v["url"]
+            .as_str()
+            .unwrap()
+            .starts_with("https://accounts.google.com/"));
+        assert!(v["url"].as_str().unwrap().contains("cid-123"));
+        let resp = call_raw(
+            &state,
+            "GET",
+            "/api/google/callback?error=access_denied",
+            None,
+        );
+        assert_eq!(resp.status, 302);
+        assert!(resp
+            .headers
+            .iter()
+            .any(|(k, val)| k == "Location" && val == "/?google=denied#/settings"));
+        let resp = call_raw(&state, "GET", "/api/google/callback", None);
+        assert_eq!(resp.status, 302);
+        let (st, v) = call(&state, "GET", "/api/google/contacts", None);
+        assert_eq!(st, 502);
+        assert_eq!(v["notConnected"], false);
+        assert!(v["error"].as_str().unwrap().contains("OAuth client"));
+        set_setting(&state, "google", "refreshToken", json!("refresh-xyz"));
+        set_setting(&state, "google", "email", json!("me@gmail.com"));
+        let (st, _) = call(&state, "POST", "/api/google/disconnect", None);
+        assert_eq!(st, 200);
+        assert_eq!(settings(&state).string("google", "refreshToken"), "");
+        assert_eq!(settings(&state).string("google", "email"), "");
+
+        // Import contacts: dedupe by email / name / GV, cap reporting.
+        let (st, v) = call(
+            &state,
+            "POST",
+            "/api/import-contacts",
+            Some(json!({ "contacts": [
+                { "name": "Cara", "email": "cara@example.com" },
+                { "name": "Ada Clone", "email": "ADA@example.com" },
+                { "name": "Ben" },
+                { "name": "", "gv_number": "+1 (513) 967-2841" },
+                { "name": "", "email": "", "gv_number": "" }
+            ]})),
+        );
+        assert_eq!(st, 200, "{v}");
+        assert_eq!(v["imported"], 2);
+        assert_eq!(v["skipped"], 2);
+        assert_eq!(v["capped"], false);
+        let (_, v) = call(&state, "GET", "/api/contacts", None);
+        assert_eq!(v["contacts"].as_array().unwrap().len(), 4);
+
+        // Harvest routes: unconfigured gate, then cache-served answers.
+        let (st, v) = call(&state, "GET", "/api/recent-sms", None);
+        assert_eq!(
+            (st, v["error"].as_str().unwrap()),
+            (400, "Add your mail account in Settings first.")
+        );
+        set_setting(&state, "imap", "host", json!("imap.example.com"));
+        *state.sms_cache.lock().unwrap() = Some(crate::app::SmsCache {
+            at_ms: crate::db::now_millis(),
+            conversations: vec![crate::app::SmsConversation {
+                number: "5139672841".into(),
+                name: "Cara".into(),
+                count: 3,
+                last_date: "2026-12-24".into(),
+                reply_to: Some((
+                    "<gv1@google.com>".into(),
+                    "cara@txt.voice.google.com".into(),
+                    "New text".into(),
+                )),
+            }],
+            scanned: 42,
+        });
+        let (st, v) = call(&state, "GET", "/api/recent-sms", None);
+        assert_eq!(st, 200, "{v}");
+        assert_eq!(v["scanned"], 42);
+        assert_eq!(
+            v["conversations"][0]["replyTo"]["messageId"],
+            "<gv1@google.com>"
+        );
+        // The imported GV contact cross-references by number.
+        assert!(v["conversations"][0]["contact"]["id"].is_string());
+        *state.sent_cache.lock().unwrap() = Some(crate::app::SentCache {
+            at_ms: crate::db::now_millis(),
+            contacts: vec![("Dee".into(), "dee@example.com".into(), 7)],
+        });
+        let (st, v) = call(&state, "GET", "/api/sent-contacts", None);
+        assert_eq!(st, 200);
+        assert_eq!(v["contacts"][0]["email"], "dee@example.com");
+        assert_eq!(v["contacts"][0]["count"], 7);
+
+        // Settings test: unknown service, google 500, smtp stub OK,
+        // matrix stub whoami (persists userId) + rooms.
+        let (st, v) = call(
+            &state,
+            "POST",
+            "/api/settings/test",
+            Some(json!({ "service": "nope" })),
+        );
+        assert_eq!((st, v["error"].as_str().unwrap()), (400, "unknown service"));
+        let (st, v) = call(
+            &state,
+            "POST",
+            "/api/settings/test",
+            Some(json!({ "service": "google" })),
+        );
+        assert_eq!(st, 500);
+        assert!(v["error"].as_str().unwrap().contains("OAuth client"));
+        let (port, _rx) = smtp_stub(1);
+        smtp_settings(&state, port);
+        let (st, v) = call(
+            &state,
+            "POST",
+            "/api/settings/test",
+            Some(json!({ "service": "smtp" })),
+        );
+        assert_eq!((st, v["ok"].clone()), (200, json!(true)));
+        let whoami = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 25\r\n\r\n{\"user_id\":\"@me:example\"}";
+        let rooms = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 34\r\n\r\n{\"joined_rooms\":[\"!room:example\"]}";
+        let name = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 17\r\n\r\n{\"name\":\"Ada DM\"}";
+        let (port, _rx) = http_stub_seq(vec![whoami, rooms, name]);
+        set_setting(
+            &state,
+            "matrix",
+            "homeserver",
+            json!(format!("http://127.0.0.1:{port}")),
+        );
+        set_setting(&state, "matrix", "token", json!("tok-123"));
+        let (st, v) = call(
+            &state,
+            "POST",
+            "/api/settings/test",
+            Some(json!({ "service": "matrix" })),
+        );
+        assert_eq!(st, 200, "{v}");
+        assert_eq!(v["userId"], "@me:example");
+        assert_eq!(settings(&state).string("matrix", "userId"), "@me:example");
+        let (st, v) = call(&state, "GET", "/api/matrix/rooms", None);
+        assert_eq!(st, 200, "{v}");
+        assert_eq!(v["rooms"][0]["id"], "!room:example");
+        assert_eq!(v["rooms"][0]["name"], "Ada DM");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn commitments_decisions_suggestions_nudges_routes() {
+        let (root, state) = fixture("commit11");
+        let conv = conv_of(&state, "Ada", "ada@example.com");
+
+        // Manual commitment + list/due/nudge/patch/delete.
+        let (st, v) = call(
+            &state,
+            "POST",
+            &format!("/api/conversations/{conv}/commitments"),
+            Some(json!({ "text": "Send the draft", "due_date": "2020-01-01" })),
+        );
+        assert_eq!(st, 201, "{v}");
+        let cid = v["commitment"]["id"].as_str().unwrap().to_string();
+        assert_eq!(v["commitment"]["owner"], "me");
+        assert_eq!(v["commitment"]["source"], "manual");
+        let (st, v) = call(
+            &state,
+            "POST",
+            &format!("/api/conversations/{conv}/commitments"),
+            Some(json!({ "text": "  " })),
+        );
+        assert_eq!(st, 400);
+        assert!(v["error"].as_str().unwrap().contains("some text"));
+        let (st, _) = call(&state, "GET", "/api/conversations/ghost/commitments", None);
+        assert_eq!(st, 404);
+        let (_, v) = call(
+            &state,
+            "GET",
+            &format!("/api/conversations/{conv}/commitments?q=draft&status=open"),
+            None,
+        );
+        assert_eq!(v["commitments"].as_array().unwrap().len(), 1);
+        let (_, v) = call(&state, "GET", "/api/commitments/due", None);
+        assert_eq!(v["commitments"].as_array().unwrap().len(), 1);
+        let (st, v) = call(
+            &state,
+            "POST",
+            &format!("/api/commitments/{cid}/nudge"),
+            None,
+        );
+        assert_eq!(st, 200);
+        assert!(!v["commitment"]["last_nudged_at"]
+            .as_str()
+            .unwrap()
+            .is_empty());
+        let (_, v) = call(&state, "GET", "/api/commitments/due", None);
+        assert_eq!(v["commitments"].as_array().unwrap().len(), 0);
+        let (_, v) = call(&state, "GET", "/api/commitments/all?q=send", None);
+        assert_eq!(v["commitments"].as_array().unwrap().len(), 1);
+        assert!(v["commitments"][0]["conversation_title"].is_string());
+        let (st, v) = call(
+            &state,
+            "PATCH",
+            &format!("/api/commitments/{cid}"),
+            Some(json!({ "status": "done", "text": "Send the final draft" })),
+        );
+        assert_eq!(st, 200);
+        assert_eq!(v["commitment"]["status"], "done");
+        let (st, _) = call(
+            &state,
+            "PATCH",
+            "/api/commitments/ghost",
+            Some(json!({ "status": "done" })),
+        );
+        assert_eq!(st, 404);
+
+        // Decisions.
+        let (st, v) = call(
+            &state,
+            "POST",
+            &format!("/api/conversations/{conv}/decisions"),
+            Some(json!({ "text": "Ship on Friday", "participants": ["me"] })),
+        );
+        assert_eq!(st, 201, "{v}");
+        let did = v["decision"]["id"].as_str().unwrap().to_string();
+        let (_, v) = call(
+            &state,
+            "GET",
+            &format!("/api/conversations/{conv}/decisions"),
+            None,
+        );
+        assert_eq!(v["decisions"].as_array().unwrap().len(), 1);
+        let (_, v) = call(&state, "GET", "/api/decisions/all?q=ship", None);
+        assert_eq!(v["decisions"].as_array().unwrap().len(), 1);
+        let (st, v) = call(
+            &state,
+            "PATCH",
+            &format!("/api/decisions/{did}"),
+            Some(json!({ "text": "Ship on Monday" })),
+        );
+        assert_eq!(st, 200);
+        assert_eq!(v["decision"]["text"], "Ship on Monday");
+
+        // Exports: JSON pretty + CSV with disposition headers.
+        let resp = call_raw(&state, "GET", "/api/commitments/export", None);
+        assert_eq!(resp.status, 200);
+        assert!(resp.headers.iter().any(|(k, val)| {
+            k == "Content-Disposition" && val.contains("relay-commitments.json")
+        }));
+        let v: Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["commitments"].as_array().unwrap().len(), 1);
+        assert!(v.get("language_patterns").is_some());
+        let resp = call_raw(&state, "GET", "/api/decisions/export?format=csv", None);
+        assert!(resp
+            .headers
+            .iter()
+            .any(|(k, val)| k == "Content-Type" && val == "text/csv"));
+        assert!(String::from_utf8_lossy(&resp.body).contains("Ship on Monday"));
+
+        // Suggestions: seed two rows, confirm one, dismiss the other.
+        let db = state.db.as_deref().unwrap();
+        let msg = db
+            .insert_message(NewMessage {
+                conversation_id: conv.clone(),
+                channel: "email".into(),
+                direction: "out".into(),
+                body: "I will send the report tomorrow".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        for (sid, class) in [("sug-1", "commitment"), ("sug-2", "decision")] {
+            db.with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO suggestions (id, conversation_id, message_id, class, reason, \
+                     due_date, due_time, created_at) VALUES (?, ?, ?, ?, 'because', '', '', ?)",
+                    rusqlite::params![sid, conv, msg.id, class, crate::db::now_iso()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        }
+        let (st, v) = call(
+            &state,
+            "GET",
+            &format!("/api/conversations/{conv}/suggestions"),
+            None,
+        );
+        assert_eq!(st, 200);
+        assert_eq!(v["suggestions"].as_array().unwrap().len(), 2);
+        let (st, v) = call(
+            &state,
+            "POST",
+            "/api/suggestions/sug-1/confirm",
+            Some(json!({ "text": "Send the report" })),
+        );
+        assert_eq!(st, 201, "{v}");
+        assert_eq!(v["record"]["text"], "Send the report");
+        let (st, v) = call(&state, "POST", "/api/suggestions/sug-2/dismiss", None);
+        assert_eq!((st, v["ok"].clone()), (200, json!(true)));
+        let (st, _) = call(
+            &state,
+            "POST",
+            "/api/suggestions/ghost/confirm",
+            Some(json!({})),
+        );
+        assert_eq!(st, 404);
+
+        // Nudges list + action error mapping.
+        let (st, v) = call(&state, "GET", "/api/nudges", None);
+        assert_eq!(st, 200);
+        assert!(v["nudges"].is_array());
+        let (st, _) = call(
+            &state,
+            "POST",
+            "/api/nudges/stale%3Aghost/snooze",
+            Some(json!({ "days": 3 })),
+        );
+        assert_eq!(st, 404);
+        let (st, v) = call(
+            &state,
+            "POST",
+            &format!("/api/nudges/stale%3A{conv}/snooze"),
+            Some(json!({ "days": 99 })),
+        );
+        assert_eq!(st, 400);
+        assert!(v["error"].as_str().unwrap().contains("Snooze"));
+        let (st, v) = call(
+            &state,
+            "POST",
+            &format!("/api/nudges/stale%3A{conv}/snooze"),
+            Some(json!({ "days": 3 })),
+        );
+        assert_eq!(st, 200, "{v}");
+        assert!(v["state"]["snoozed_until"].as_i64().unwrap() > 0);
+
+        // Deletes + 404s.
+        let (st, _) = call(&state, "DELETE", &format!("/api/commitments/{cid}"), None);
+        assert_eq!(st, 200);
+        let (st, _) = call(&state, "DELETE", &format!("/api/commitments/{cid}"), None);
+        assert_eq!(st, 404);
+        let (st, _) = call(&state, "DELETE", &format!("/api/decisions/{did}"), None);
+        assert_eq!(st, 200);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Stub IMAP: `handler(cmd, current_mailbox)` -> response with
+    /// `{tag}` substituted. Tracks SELECT/EXAMINE per connection.
+    fn imap_stub<F>(conns: usize, handler: F) -> u16
+    where
+        F: Fn(&str, &str) -> String + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handler = std::sync::Arc::new(handler);
+        thread::spawn(move || {
+            for _ in 0..conns {
+                let Ok((sock, _)) = listener.accept() else {
+                    return;
+                };
+                sock.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .ok();
+                let mut reader = BufReader::new(sock.try_clone().unwrap());
+                let mut writer = sock;
+                let _ = writer.write_all(b"* OK fake-imap ready\r\n");
+                let mut mailbox = String::new();
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                    let line = line.trim_end_matches("\r\n").to_string();
+                    let mut split = line.splitn(2, ' ');
+                    let tag = split.next().unwrap_or("").to_string();
+                    let cmd = split.next().unwrap_or("").to_string();
+                    let up = cmd.to_ascii_uppercase();
+                    if up.starts_with("LOGOUT") {
+                        let _ = writer
+                            .write_all(format!("* BYE bye\r\n{tag} OK logged out\r\n").as_bytes());
+                        break;
+                    }
+                    if up.starts_with("SELECT ") || up.starts_with("EXAMINE ") {
+                        mailbox = cmd
+                            .split_whitespace()
+                            .nth(1)
+                            .unwrap_or("")
+                            .trim_matches('"')
+                            .to_string();
+                    }
+                    let resp = handler(&cmd, &mailbox).replace("{tag}", &tag);
+                    if writer.write_all(resp.as_bytes()).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        port
+    }
+
+    fn env_line(
+        uid: &str,
+        subject: &str,
+        from: (&str, &str, &str),
+        to: &[(&str, &str)],
+        mid: &str,
+    ) -> String {
+        let addr =
+            |name: &str, mbox: &str, host: &str| format!("(\"{name}\" NIL \"{mbox}\" \"{host}\")");
+        let to_list = if to.is_empty() {
+            "NIL".to_string()
+        } else {
+            format!(
+                "({})",
+                to.iter()
+                    .map(|(m, h)| addr(" ", m, h))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            )
+        };
+        format!(
+            "* 1 FETCH (UID {uid} INTERNALDATE \"17-Sep-2026 12:00:00 +0000\" ENVELOPE \
+             (\"Wed, 17 Sep 2026 12:00:00 +0000\" \"{subject}\" ({}) NIL NIL {to_list} NIL NIL NIL \"{mid}\"))\r\n",
+            addr(from.0, from.1, from.2)
+        )
+    }
+
+    fn text_line(uid: &str, text: &str) -> String {
+        format!(
+            "* 1 FETCH (UID {uid} BODY[TEXT] {{{}}}\r\n{text}\r\n)\r\n",
+            text.len()
+        )
+    }
+
+    fn plain_imap_cfg(port: u16) -> ImapConfig {
+        ImapConfig {
+            host: "127.0.0.1".into(),
+            port,
+            user: "me@example.com".into(),
+            pass: "hunter2".into(),
+            secure: false,
+            notes_folder: "Notes".into(),
+        }
+    }
+
+    #[test]
+    fn poll_loops_over_stub_imap_and_matrix() {
+        let (root, state) = fixture("poll11");
+        let db = state.db.as_deref().unwrap();
+        add_contact(
+            &state,
+            "Ada",
+            json!({ "email": "ada@example.com", "matrix_room_id": "!ada:example" }),
+        );
+        add_contact(&state, "Ben", json!({ "email": "ben@example.com" }));
+        add_contact(&state, "Cara", json!({ "gv_number": "5139672841" }));
+        set_setting(&state, "imap", "host", json!("127.0.0.1"));
+        set_setting(&state, "imap", "user", json!("me@example.com"));
+        set_setting(&state, "smtp", "from", json!("me@example.com"));
+
+        let ics = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:meet1@t\r\nDTSTART:20261226T170000Z\r\nDTEND:20261226T180000Z\r\nSUMMARY:Team lunch\r\nORGANIZER:mailto:ada@example.com\r\nEND:VEVENT\r\nEND:VCALENDAR";
+        let raw11 = format!(
+            "From: Ada <ada@example.com>\r\nContent-Type: multipart/mixed; boundary=\"b1\"\r\n\r\n\
+             --b1\r\nContent-Type: text/plain\r\n\r\nhello group\r\n\
+             --b1\r\nContent-Type: text/plain; name=\"note.txt\"\r\nContent-Disposition: attachment; filename=\"note.txt\"\r\n\r\nfile bytes\r\n\
+             --b1\r\nContent-Type: text/calendar; name=\"invite.ics\"\r\nContent-Disposition: attachment; filename=\"invite.ics\"\r\n\r\n{ics}\r\n--b1--\r\n"
+        );
+        let handler = move |cmd: &str, mailbox: &str| -> String {
+            let up = cmd.to_ascii_uppercase();
+            if up.starts_with("LOGIN") {
+                "{tag} OK logged in\r\n".into()
+            } else if up.starts_with("SELECT") || up.starts_with("EXAMINE") {
+                "* 4 EXISTS\r\n{tag} OK selected\r\n".into()
+            } else if up.starts_with("LIST") {
+                "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n* LIST (\\HasNoChildren) \"/\" \"Sent\"\r\n{tag} OK listed\r\n".into()
+            } else if up.contains("SEARCH UNSEEN") {
+                if mailbox == "Notes" {
+                    "* SEARCH 31\r\n{tag} OK searched\r\n".into()
+                } else {
+                    "* SEARCH 11 12 13 14\r\n{tag} OK searched\r\n".into()
+                }
+            } else if up.contains("SEARCH SINCE") {
+                "* SEARCH 21\r\n{tag} OK searched\r\n".into()
+            } else if up.contains("SEARCH UID") {
+                "* SEARCH\r\n{tag} OK searched\r\n".into()
+            } else if up.contains("ENVELOPE") {
+                let mut s = String::new();
+                if cmd.contains("11") {
+                    s += &env_line(
+                        "11",
+                        "Lunch",
+                        ("Ada", "ada", "example.com"),
+                        &[("me", "example.com"), ("ben", "example.com")],
+                        "<m11@example.com>",
+                    );
+                }
+                if cmd.contains("12") {
+                    s += &env_line(
+                        "12",
+                        "New text message from Cara (513) 967-2841",
+                        (
+                            "Cara (SMS)",
+                            "12014720451.15139672841.TOK",
+                            "txt.voice.google.com",
+                        ),
+                        &[("me", "example.com")],
+                        "<m12@google.com>",
+                    );
+                }
+                if cmd.contains("13") {
+                    s += &env_line(
+                        "13",
+                        "New missed call from Cara.",
+                        ("Google Voice", "voice-noreply", "google.com"),
+                        &[("me", "example.com")],
+                        "<m13@google.com>",
+                    );
+                }
+                if cmd.contains("14") {
+                    s += &env_line(
+                        "14",
+                        "Spam",
+                        ("Stranger", "stranger", "example.com"),
+                        &[("me", "example.com")],
+                        "<m14@example.com>",
+                    );
+                }
+                if cmd.contains("21") {
+                    s += &env_line(
+                        "21",
+                        "Sent hello",
+                        ("Me", "me", "example.com"),
+                        &[("ada", "example.com")],
+                        "<m21@example.com>",
+                    );
+                }
+                if cmd.contains("31") {
+                    s += &env_line(
+                        "31",
+                        "Note title",
+                        ("Me", "me", "example.com"),
+                        &[("me", "example.com")],
+                        "<n31@example.com>",
+                    );
+                }
+                s + "{tag} OK envelopes\r\n"
+            } else if up.contains("BODY.PEEK[TEXT]") {
+                let mut s = String::new();
+                if cmd.contains("11") {
+                    s += &text_line("11", "Content-Type: text/plain\r\n\r\nhello group\n\nOn Tue, Sep 15, 2026 at 9:17 PM Ben <ben@example.com> wrote:\n> old");
+                }
+                if cmd.contains("12") {
+                    s += &text_line("12", "Content-Type: text/plain\r\n\r\nhey cara\n\nTo respond to this text message, reply to this email.");
+                }
+                if cmd.contains("13") {
+                    s += &text_line("13", "Content-Type: text/plain\r\n\r\nYou missed a call from Cara (513) 967-2841.");
+                }
+                if cmd.contains("14") {
+                    s += &text_line("14", "Content-Type: text/plain\r\n\r\nbuy stuff");
+                }
+                if cmd.contains("21") {
+                    s += &text_line("21", "Content-Type: text/plain\r\n\r\nsent from my phone");
+                }
+                if cmd.contains("31") {
+                    s += &text_line("31", "Content-Type: text/plain\r\n\r\n# note body");
+                }
+                s + "{tag} OK text\r\n"
+            } else if up.contains("HEADER.FIELDS") {
+                "{tag} OK hdrs\r\n".into()
+            } else if up.contains("RFC822.SIZE") {
+                let uid = cmd.split_whitespace().nth(2).unwrap_or("11");
+                format!("* 1 FETCH (UID {uid} RFC822.SIZE 1000)\r\n{{tag}} OK size\r\n")
+            } else if up.contains("BODY.PEEK[]") {
+                if cmd.contains(" 11 ") {
+                    format!(
+                        "* 1 FETCH (UID 11 BODY[] {{{}}}\r\n{raw11}\r\n)\r\n{{tag}} OK body\r\n",
+                        raw11.len()
+                    )
+                } else {
+                    let uid = cmd.split_whitespace().nth(2).unwrap_or("21");
+                    let raw = "From: me@example.com\r\n\r\nplain sent mail";
+                    format!(
+                        "* 1 FETCH (UID {uid} BODY[] {{{}}}\r\n{raw}\r\n)\r\n{{tag}} OK body\r\n",
+                        raw.len()
+                    )
+                }
+            } else if up.contains("UID STORE") {
+                "{tag} OK stored\r\n".into()
+            } else {
+                "{tag} BAD unknown\r\n".into()
+            }
+        };
+        // fetch_unseen + attachments + sent-mail (list/examine/search/
+        // envelopes/text/attachments) + notes x2 + sent again.
+        let port = imap_stub(8, handler);
+        let cfg = plain_imap_cfg(port);
+        let s = settings(&state);
+
+        poll_mail_inner(&state, db, &s, &cfg).unwrap();
+        // Group thread for Ada+Ben email, quote-stripped, with files+ics.
+        let groups: Vec<_> = db
+            .list_conversations(true)
+            .unwrap()
+            .into_iter()
+            .filter(|c| c.conversation.is_group != 0)
+            .collect();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].conversation.name, "Ada & Ben");
+        let msgs = db
+            .list_messages(&groups[0].conversation.id, 10, None)
+            .unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].channel, "email");
+        assert_eq!(msgs[0].body, "hello group");
+        let atts = db
+            .list_attachments_for_messages(std::slice::from_ref(&msgs[0].id))
+            .unwrap();
+        assert_eq!(atts.len(), 2);
+        let appts = db.list_appointments(&groups[0].conversation.id).unwrap();
+        assert_eq!(appts.len(), 1);
+        assert_eq!(appts[0].title, "Team lunch");
+        assert_eq!(appts[0].status, "received");
+        // Cara SMS + missed call in her DM; GV reply recorded.
+        let cara = db
+            .list_contacts()
+            .unwrap()
+            .into_iter()
+            .find(|c| c.name == "Cara")
+            .unwrap();
+        let cara_conv = db.dm_for(&cara.id).unwrap().id;
+        let msgs = db.list_messages(&cara_conv, 10, None).unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert!(msgs
+            .iter()
+            .any(|m| m.body == "hey cara" && m.channel == "sms"));
+        assert!(msgs.iter().any(|m| m.body == "📞 Missed call from Cara"));
+        assert!(db
+            .kv_get("gv:reply:5139672841")
+            .unwrap()
+            .contains("<m12@google.com>"));
+        // Stranger mail skipped entirely.
+        assert!(!db.has_external_id("mail:14").unwrap());
+
+        // Sent-mail import + watermark; second run is a no-op.
+        poll_sent_mail(&state, db, &cfg).unwrap();
+        assert_eq!(db.kv_get("imap:sent:box").unwrap(), "Sent");
+        assert_eq!(db.kv_get("imap:sent:lastuid").unwrap(), "21");
+        let ada = db
+            .list_contacts()
+            .unwrap()
+            .into_iter()
+            .find(|c| c.name == "Ada")
+            .unwrap();
+        let ada_conv = db.dm_for(&ada.id).unwrap().id;
+        let msgs = db.list_messages(&ada_conv, 10, None).unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].direction, "out");
+        assert_eq!(msgs[0].body, "sent from my phone");
+        assert_eq!(msgs[0].status, "sent");
+        poll_sent_mail(&state, db, &cfg).unwrap();
+        assert_eq!(db.list_messages(&ada_conv, 10, None).unwrap().len(), 1);
+
+        // Notes folder harvest + uid dedupe.
+        poll_notes_folder_inner(db, &cfg, "Notes");
+        let notes = db.list_notes_mail("1970-01-01T00:00:00.000Z", 10).unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].subject, "Note title");
+        assert_eq!(notes[0].body, "# note body");
+        poll_notes_folder_inner(db, &cfg, "Notes");
+        assert_eq!(
+            db.list_notes_mail("1970-01-01T00:00:00.000Z", 10)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Matrix poll: preset since (not first), own echo + unknown
+        // room skipped, batch token advanced.
+        db.kv_set("matrix_since", "s1").unwrap();
+        let sync_body = json!({
+            "next_batch": "s2",
+            "rooms": { "join": {
+                "!ada:example": { "timeline": { "events": [
+                    { "type": "m.room.message", "event_id": "$e1", "sender": "@ada:example",
+                      "origin_server_ts": 1766000000000i64, "content": { "msgtype": "m.text", "body": "hi matrix" } },
+                    { "type": "m.room.message", "event_id": "$e2", "sender": "@me:example",
+                      "origin_server_ts": 1766000001000i64, "content": { "msgtype": "m.text", "body": "own echo" } }
+                ]}},
+                "!unknown:example": { "timeline": { "events": [
+                    { "type": "m.room.message", "event_id": "$e3", "sender": "@x:example",
+                      "origin_server_ts": 1766000002000i64, "content": { "msgtype": "m.text", "body": "skip me" } }
+                ]}}
+            }}
+        })
+        .to_string();
+        let reply: &'static str = Box::leak(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{sync_body}",
+                sync_body.len()
+            )
+            .into_boxed_str(),
+        );
+        let (port, _rx) = http_stub(reply);
+        set_setting(
+            &state,
+            "matrix",
+            "homeserver",
+            json!(format!("http://127.0.0.1:{port}")),
+        );
+        set_setting(&state, "matrix", "token", json!("tok-123"));
+        set_setting(&state, "matrix", "userId", json!("@me:example"));
+        poll_matrix_once(&state);
+        assert_eq!(db.kv_get("matrix_since").unwrap(), "s2");
+        let msgs = db.list_messages(&ada_conv, 10, None).unwrap();
+        assert!(msgs
+            .iter()
+            .any(|m| m.channel == "matrix" && m.body == "hi matrix"));
+        assert!(!msgs.iter().any(|m| m.body == "own echo"));
+        assert!(state.last_poll.lock().unwrap().matrix.is_some());
+
+        // Manual poll route with nothing configured: sweeps only.
+        let (root2, state2) = fixture("pollroute11");
+        let (st, v) = call(&state2, "POST", "/api/poll", None);
+        assert_eq!(st, 200, "{v}");
+        assert_eq!(v["ok"], true);
+        assert!(v["lastPoll"].is_object());
+        let _ = fs::remove_dir_all(&root2);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn migrate_participants_and_boot_sweeps() {
+        let (root, state) = fixture("migrate11");
+        let db = state.db.as_deref().unwrap();
+        let ada = add_contact(&state, "Ada", json!({ "email": "ada@example.com" }));
+        add_contact(&state, "Ben", json!({ "email": "ben@example.com" }));
+        let ada_conv = db.dm_for(ada["id"].as_str().unwrap()).unwrap().id;
+        set_setting(&state, "imap", "host", json!("127.0.0.1"));
+        set_setting(&state, "imap", "user", json!("me@example.com"));
+        set_setting(&state, "smtp", "from", json!("me@example.com"));
+        // Old mail: no participants recorded, sitting in Ada's DM.
+        let old = db
+            .insert_message(NewMessage {
+                conversation_id: ada_conv.clone(),
+                channel: "email".into(),
+                direction: "in".into(),
+                body: "old group mail".into(),
+                subject: "Old".into(),
+                message_id: Some("<old@example.com>".into()),
+                participants: Some(vec![]),
+                ..Default::default()
+            })
+            .unwrap();
+        // insert_message writes "[]" for empty participants; blank it
+        // to the pre-participants shape too (both are stale).
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE messages SET participants = '' WHERE id = ?",
+                rusqlite::params![old.id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let handler = |cmd: &str, _mailbox: &str| -> String {
+            let up = cmd.to_ascii_uppercase();
+            if up.starts_with("LOGIN") {
+                "{tag} OK logged in\r\n".into()
+            } else if up.starts_with("SELECT") || up.starts_with("EXAMINE") {
+                "* 1 EXISTS\r\n{tag} OK selected\r\n".into()
+            } else if up.starts_with("LIST") {
+                "* LIST (\\HasNoChildren) \"/\" \"Sent\"\r\n{tag} OK listed\r\n".into()
+            } else if up.contains("SEARCH HEADER") {
+                "* SEARCH 41\r\n{tag} OK searched\r\n".into()
+            } else if up.contains("ENVELOPE") {
+                env_line(
+                    "41",
+                    "Old",
+                    ("Ada", "ada", "example.com"),
+                    &[("me", "example.com"), ("ben", "example.com")],
+                    "<old@example.com>",
+                ) + "{tag} OK envelopes\r\n"
+            } else {
+                "{tag} BAD unknown\r\n".into()
+            }
+        };
+        let port = imap_stub(2, handler);
+        let cfg = plain_imap_cfg(port);
+
+        // Dry run: counts + would-be group preview, nothing written.
+        let stats = migrate_message_participants(&state, true, &cfg).unwrap();
+        assert_eq!(stats["scanned"], 1);
+        assert_eq!(stats["enriched"], 1);
+        assert_eq!(stats["moved"], 1);
+        assert_eq!(stats["unresolved"], 0);
+        assert_eq!(stats["groups"][0]["id"], "new");
+        assert_eq!(stats["groups"][0]["name"], "Ada & Ben (new)");
+        assert_eq!(
+            db.get_message(&old.id).unwrap().unwrap().conversation_id,
+            ada_conv
+        );
+
+        // Real run: participants backfilled, mail re-threaded.
+        let stats = migrate_message_participants(&state, false, &cfg).unwrap();
+        assert_eq!(stats["moved"], 1);
+        let moved_msg = db.get_message(&old.id).unwrap().unwrap();
+        assert_ne!(moved_msg.conversation_id, ada_conv);
+        let parts: Value = serde_json::from_str(&moved_msg.participants).unwrap();
+        assert_eq!(parts.as_array().unwrap().len(), 2);
+        let group = db
+            .get_conversation(&moved_msg.conversation_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(group.name, "Ada & Ben");
+        assert_eq!(group.is_group, 1);
+
+        // Route shape (no IMAP reachable now — phase 1 unresolved is
+        // fine, nothing stale remains).
+        let (st, v) = call(
+            &state,
+            "POST",
+            "/api/migrate-participants",
+            Some(json!({ "dry_run": true })),
+        );
+        assert_eq!(st, 200, "{v}");
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["dry_run"], true);
+        assert_eq!(v["scanned"], 0);
+
+        // Boot sweeps: GV footer scrub + quote strip (IMAP repair
+        // needs a configured mailbox; unset it first).
+        set_setting(&state, "imap", "host", json!(""));
+        let sms = db
+            .insert_message(NewMessage {
+                conversation_id: ada_conv.clone(),
+                channel: "sms".into(),
+                direction: "in".into(),
+                body: "hey\n\nTo respond to this text message, reply to this email. YOUR ACCOUNT <https://voice.google.com>".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let mail = db
+            .insert_message(NewMessage {
+                conversation_id: ada_conv.clone(),
+                channel: "email".into(),
+                direction: "in".into(),
+                body:
+                    "fresh\n\nOn Tue, Sep 15, 2026 at 9:17 PM Ben <ben@example.com> wrote:\n> old"
+                        .into(),
+                ..Default::default()
+            })
+            .unwrap();
+        boot_sweeps(&state);
+        assert_eq!(db.get_message(&sms.id).unwrap().unwrap().body, "hey");
+        assert_eq!(db.get_message(&mail.id).unwrap().unwrap().body, "fresh");
         let _ = fs::remove_dir_all(&root);
     }
 }
