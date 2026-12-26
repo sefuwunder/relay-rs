@@ -9,6 +9,10 @@ license = "MIT"
 name = "relay-rs"
 path = "src/main.rs"
 
+[[bin]]
+name = "ninep-server"
+path = "src/bin/ninep-server.rs"
+
 # Minimal crates only (port plan): SQLite, TLS, JSON. HTTP, MIME, iCal,
 # dates and 9P are hand-rolled in src/. rustls/webpki-roots arrive with the
 # scaffold so the lockfile is settled before the smtp/imap/matrix units.

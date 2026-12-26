@@ -103,15 +103,23 @@ verbatim):
   /sync) on detached threads at the TS cadences, plus the boot repair
   sweeps (GV footer scrub, truncated-body/Message-ID repair,
   quote-strip)
-- [ ] 12. `ninep.rs` + `ninep-server.rs` (read-only 9P, port 9006)
+- [x] 12. `ninep.rs` + `ninep_server.rs` — the vendored 9P2000 library
+  (server + sequential client) and Relay's read-only tree
+  (`/contacts/<id>/…`, `/threads/<conv>/…/messages/<msg>/…`) as a
+  separate `ninep-server` binary, loopback port 9006
+  (`NINEP_PORT`, `RELAY_DATA_DIR`), database opened read-only and
+  never migrated there. Quirks kept: failed walks answer Rerror
+  (no partial qids), no parent walk, writes must start at offset 0,
+  reads cap at `msize - 11`
 - [ ] 13. Parity pass (TS test checks ported, stubbed backends)
 - [ ] 14. Hardening + cutover doc
 
 Until the port completes, the Bun app remains the one to run; relay-rs
 now answers the full REST API against the real DB (which it opens and
-migrates at boot), serves the frontend shell, and runs the mail/Matrix
-poll loops. Still to come: the read-only 9P surface (unit 12), the
-parity pass (13), and hardening + cutover doc (14).
+migrates at boot), serves the frontend shell, runs the mail/Matrix
+poll loops, and serves the read-only 9P tree
+(`./target/release/ninep-server`, port 9006). Still to come: the
+parity pass (13) and hardening + cutover doc (14).
 
 ## Tests
 

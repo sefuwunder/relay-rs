@@ -17,6 +17,8 @@ pub mod http;
 pub mod ical;
 pub mod imap;
 pub mod matrix;
+pub mod ninep;
+pub mod ninep_server;
 pub mod nudges;
 pub mod server;
 pub mod smtp;
