@@ -111,15 +111,22 @@ verbatim):
   never migrated there. Quirks kept: failed walks answer Rerror
   (no partial qids), no parent walk, writes must start at offset 0,
   reads cap at `msize - 11`
-- [ ] 13. Parity pass (TS test checks ported, stubbed backends)
+- [x] 13. Parity pass — every Bun `tests/*-check.ts` scenario mapped
+  to its Rust tests and the frontend checks run against this repo's
+  `public/` (14/15 files, 584 assertions; the one failure is a
+  date bug in the Bun check itself), plus black-box binary tests
+  (`tests/parity.rs`: fresh-directory boot, email/Matrix/agent
+  sends and inbound Matrix poll against stubbed backends, restart
+  persistence on the same DB, `ninep-server` read-only). Full
+  mapping + consolidated deviations in [PARITY.md](PARITY.md)
 - [ ] 14. Hardening + cutover doc
 
 Until the port completes, the Bun app remains the one to run; relay-rs
 now answers the full REST API against the real DB (which it opens and
 migrates at boot), serves the frontend shell, runs the mail/Matrix
-poll loops, and serves the read-only 9P tree
-(`./target/release/ninep-server`, port 9006). Still to come: the
-parity pass (13) and hardening + cutover doc (14).
+poll loops, serves the read-only 9P tree
+(`./target/release/ninep-server`, port 9006), and has passed the
+parity pass (13). Still to come: hardening + cutover doc (14).
 
 ## Tests
 
@@ -127,8 +134,10 @@ parity pass (13) and hardening + cutover doc (14).
 cargo test
 ```
 
-Unit tests cover config merge/readiness, URL normalization, and static /
-SPA / 404 dispatch; an integration test drives the server over a real
-socket (status, static, traversal, HEAD, chunked bodies, keep-alive).
-Tests use fixtures only — never a live `data/` directory or real
-mail/Matrix accounts.
+113 tests: per-module unit tests porting the Bun check scenarios,
+`tests/http_server.rs` driving the HTTP layer over a real socket
+(status, static, traversal, HEAD, chunked bodies, keep-alive), and
+`tests/parity.rs` driving the shipped binaries black-box against
+stubbed SMTP/Matrix/agent backends (see PARITY.md). Tests use
+fixtures only — never a live `data/` directory or real mail/Matrix
+accounts.
