@@ -152,7 +152,7 @@ fn status(state: &AppState) -> Response {
         Ok(n) => n,
         Err(e) => return Response::error(500, &e),
     };
-    let settings = state.settings.read().expect("settings lock");
+    let settings = crate::read_lock(&state.settings);
     let body = StatusResponse {
         smtp: settings.smtp_ready(),
         imap: settings.imap_ready(),
@@ -160,7 +160,7 @@ fn status(state: &AppState) -> Response {
         google: settings.google_ready(),
         contacts,
         max_people: MAX_PEOPLE,
-        last_poll: state.last_poll.lock().expect("last_poll lock").clone(),
+        last_poll: crate::lock(&state.last_poll).clone(),
     };
     Response::json(200, &body)
 }

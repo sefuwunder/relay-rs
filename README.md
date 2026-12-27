@@ -24,11 +24,50 @@ cargo build --release
 
 Run it from the directory holding `public/` and `data/` (paths are
 relative to the working directory, exactly like the Bun server).
-`PORT=3007 ./target/release/relay-rs` listens elsewhere.
+`PORT=3007 ./target/release/relay-rs` listens elsewhere. The read-only
+9P tree is the second binary: `./target/release/ninep-server` on
+loopback port 9006 (`NINEP_PORT`, `RELAY_DATA_DIR` override).
 
 Contacts, messages, and credentials live in gitignored `./data/`
 (`relay.db`, `config.json`, `attachments/`) — never pushed. Settings
-secrets are never logged or returned by the API (presence-only reporting).
+secrets are never logged or returned by the API (presence-only
+reporting), and `config.json` is saved atomically with mode 0600.
+
+## Cutover from the Bun app
+
+The two servers share the data directory format exactly — same
+`data/relay.db` (schema, WAL), same `data/config.json`, same
+`data/attachments/` — so cutover is a process swap, no migration:
+
+1. Build: `cargo build --release` (toolchain env as above).
+2. Stop the Bun relay. Note its working directory: that directory's
+   `data/` is the live one.
+3. Start relay-rs **from a directory whose `data/` is that same
+   directory** (symlink it, or run relay-rs from the Bun checkout —
+   its `public/` is identical). It opens and migrates the existing
+   DB at boot, runs the same boot repair sweeps, and starts the
+   mail/notes/Matrix poll loops at the same cadences:
+   `./target/release/relay-rs` → `relay listening on http://localhost:3006`.
+4. Sanity-check: `curl localhost:3006/api/status` (channel readiness
+   + contact count), open the UI, send yourself a message on each
+   configured channel, and watch one mail poll land (`lastPoll` in
+   the status response). Settings show presence-only, as before.
+5. Optionally start `ninep-server` alongside (loopback 9006).
+
+**Rollback** is the reverse swap: stop relay-rs, start the Bun relay
+against the same `data/`. Anything relay-rs wrote (messages,
+attachments, settings, poll watermarks in `kv`) is in the shared
+format and reads back in Bun; the only files relay-rs adds are
+SQLite's own `-wal`/`-shm`, which both use. One caution either way:
+never run both servers against the same `data/` at once — both poll
+IMAP/Matrix and would double-import (dedupe keys would catch most of
+it, but don't).
+
+Real-account validation is still the operator's first-run check, as
+it was for the Bun app: the port was verified end-to-end against
+stubbed SMTP/IMAP/Matrix/Google backends and differential runs
+against the Bun original (see [PARITY.md](PARITY.md)), never against
+live accounts.
 
 ## Port status
 
@@ -119,14 +158,20 @@ verbatim):
   sends and inbound Matrix poll against stubbed backends, restart
   persistence on the same DB, `ninep-server` read-only). Full
   mapping + consolidated deviations in [PARITY.md](PARITY.md)
-- [ ] 14. Hardening + cutover doc
+- [x] 14. Hardening + cutover doc — a panicking handler answers 500
+  and the connection/process carries on; poisoned locks recover
+  (the DB lock rolls back any transaction a panic left open); poll
+  iterations and the boot sweeps are panic-guarded so a bad tick
+  can't silently stop a channel; connections are capped (256 HTTP /
+  64 9P) instead of spawning unbounded threads; leading-blank-line
+  and chunked-trailer floods are rejected; CR/LF is stripped from
+  response header values; `config.json` saves atomically at mode
+  0600. Cutover/rollback steps above
 
-Until the port completes, the Bun app remains the one to run; relay-rs
-now answers the full REST API against the real DB (which it opens and
-migrates at boot), serves the frontend shell, runs the mail/Matrix
-poll loops, serves the read-only 9P tree
-(`./target/release/ninep-server`, port 9006), and has passed the
-parity pass (13). Still to come: hardening + cutover doc (14).
+**The port is complete.** relay-rs is a drop-in replacement for the
+Bun app: full REST API, frontend, poll loops, and the read-only 9P
+tree, verified against the Bun original (PARITY.md). Cut over with
+the steps above when ready; rollback is the reverse swap.
 
 ## Tests
 
@@ -134,7 +179,7 @@ parity pass (13). Still to come: hardening + cutover doc (14).
 cargo test
 ```
 
-113 tests: per-module unit tests porting the Bun check scenarios,
+118 tests: per-module unit tests porting the Bun check scenarios,
 `tests/http_server.rs` driving the HTTP layer over a real socket
 (status, static, traversal, HEAD, chunked bodies, keep-alive), and
 `tests/parity.rs` driving the shipped binaries black-box against

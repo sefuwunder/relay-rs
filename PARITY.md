@@ -94,6 +94,16 @@ Each is also documented at its module header / README unit entry.
   dereferencing `next_batch`).
 - **Poll loops**: an overrunning poll delays the next instead of
   overlapping (`setInterval` would overlap).
+- **Hardening (unit 14)**: failure modes differ from Bun where Bun's
+  are runtime accidents — a panicking handler answers
+  `500 {"error":"internal error"}` and the process carries on (Bun
+  surfaces an engine error), poisoned locks recover instead of
+  cascading panics (DB lock rolls back a dangling transaction),
+  poll ticks/boot sweeps are panic-guarded, connections are capped
+  (256 HTTP / 64 9P), blank-line/trailer floods are rejected,
+  response-header CR/LF is stripped, and `config.json` is saved
+  atomically at mode 0600 (Bun writes it directly, default mode).
+  Happy-path behavior is unchanged.
 - **9P**: node errors carry sqlite's message text where Bun's
   differs; the protocol quirks (Rerror on failed walk, no parent
   walk, offset-0 writes, `msize - 11` read cap) are kept verbatim.

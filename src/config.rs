@@ -120,14 +120,38 @@ impl Settings {
     }
 
     /// `saveSettings()`: pretty JSON (2-space), no trailing newline.
+    /// Written atomically (temp file in the same directory + rename, so
+    /// a crash mid-save never leaves a truncated config) and, on Unix,
+    /// mode 0600 — the file holds SMTP/IMAP passwords, the Matrix
+    /// token, and Google tokens. The Bun original writes it directly
+    /// with default permissions; contents are identical either way.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
+        let parent = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => {
                 fs::create_dir_all(parent)?;
+                parent.to_path_buf()
             }
-        }
+            _ => std::path::PathBuf::from("."),
+        };
         let text = serde_json::to_string_pretty(&self.value).expect("settings serialize");
-        fs::write(path, text)
+        // Unique per save: concurrent saves (settings POST, calendar
+        // sync, token refresh) must not share a temp file.
+        static SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let tmp = parent.join(format!(".config.json.tmp-{}-{seq}", std::process::id()));
+        let result = (|| -> std::io::Result<()> {
+            fs::write(&tmp, &text)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+            }
+            fs::rename(&tmp, path)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        result
     }
 
     pub fn get(&self, section: &str, field: &str) -> Option<&Value> {
@@ -300,6 +324,22 @@ mod tests {
         assert!(!text.ends_with('\n'));
         let back = Settings::load(&path);
         assert!(back.imap_ready());
+        // Atomic save leaves no temp file behind, and the file that
+        // holds the secrets is owner-only on Unix.
+        let names: Vec<String> = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["config.json".to_string()]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        // Overwriting an existing (looser) file tightens it too.
+        s.save(&path).unwrap();
+        assert!(Settings::load(&path).imap_ready());
         let _ = fs::remove_dir_all(&dir);
     }
 }

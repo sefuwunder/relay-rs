@@ -379,14 +379,23 @@ pub fn serve_ninep(root: DirNode, hostname: &str, port: u16) -> io::Result<NineP
     let handle = {
         let stop = Arc::clone(&stop);
         std::thread::spawn(move || {
+            // Loopback-only, but still bound the thread-per-connection
+            // fan-out (see http::ConnectionLimiter).
+            let limiter = Arc::new(crate::http::ConnectionLimiter::new(64));
             for stream in listener.incoming() {
                 if stop.load(Ordering::SeqCst) {
                     break;
                 }
                 match stream {
                     Ok(stream) => {
+                        let Some(permit) = limiter.try_acquire() else {
+                            continue; // at cap: drop the stream
+                        };
                         let root = Arc::clone(&root);
-                        std::thread::spawn(move || handle_conn(stream, &root));
+                        std::thread::spawn(move || {
+                            let _permit = permit;
+                            handle_conn(stream, &root);
+                        });
                     }
                     Err(_) => break,
                 }

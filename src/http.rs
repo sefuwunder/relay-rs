@@ -12,6 +12,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const MAX_BODY_BYTES: usize = 128 * 1024 * 1024;
 const MAX_LINE_BYTES: usize = 64 * 1024;
 const MAX_HEADERS: usize = 100;
+/// Leading blank lines tolerated before the request line (RFC 9112
+/// §2.2 asks for at least one); beyond this the peer is drip-feeding
+/// empty lines to hold the thread, so reject instead of looping.
+const MAX_LEADING_BLANK_LINES: usize = 8;
+/// Chunked trailer lines, capped like headers for the same reason.
+const MAX_TRAILER_LINES: usize = 100;
 
 #[derive(Debug)]
 pub struct Request {
@@ -320,10 +326,18 @@ fn read_exact_capped(reader: &mut impl Read, n: usize) -> io::Result<Vec<u8>> {
 
 pub fn read_request(reader: &mut BufReader<TcpStream>, writer: &mut TcpStream) -> ReadOutcome {
     let bad = |msg: &str| ReadOutcome::Reject(Response::error(400, msg));
-    // Skip stray blank lines before the request line (RFC 9112 §2.2).
+    // Skip stray blank lines before the request line (RFC 9112 §2.2),
+    // capped so an endless drip of empty lines can't hold the thread.
+    let mut blank_lines = 0usize;
     let mut request_line = loop {
         match read_line(reader) {
-            Ok(Some(line)) if line.is_empty() => continue,
+            Ok(Some(line)) if line.is_empty() => {
+                blank_lines += 1;
+                if blank_lines > MAX_LEADING_BLANK_LINES {
+                    return bad("bad request");
+                }
+                continue;
+            }
             Ok(Some(line)) => break line,
             Ok(None) => return ReadOutcome::Eof,
             Err(_) => return bad("bad request"),
@@ -395,11 +409,18 @@ pub fn read_request(reader: &mut BufReader<TcpStream>, writer: &mut TcpStream) -
                 Err(_) => return bad("bad request"),
             };
             if size == 0 {
-                // Trailer headers until a blank line.
+                // Trailer headers until a blank line, capped.
+                let mut trailer_lines = 0usize;
                 loop {
                     match read_line(reader) {
                         Ok(Some(l)) if l.is_empty() => break,
-                        Ok(Some(_)) => continue,
+                        Ok(Some(_)) => {
+                            trailer_lines += 1;
+                            if trailer_lines > MAX_TRAILER_LINES {
+                                return bad("bad request");
+                            }
+                            continue;
+                        }
                         _ => return bad("bad request"),
                     }
                 }
@@ -463,6 +484,10 @@ pub fn write_response(
     let mut head = format!("HTTP/1.1 {} {}\r\n", resp.status, reason(resp.status));
     head.push_str(&format!("Date: {}\r\n", now_http_date()));
     for (k, v) in &resp.headers {
+        // Header values can carry user data (attachment filenames);
+        // never let a CR/LF in one split the response head.
+        let k: String = k.chars().filter(|c| *c != '\r' && *c != '\n').collect();
+        let v: String = v.chars().filter(|c| *c != '\r' && *c != '\n').collect();
         head.push_str(&format!("{k}: {v}\r\n"));
     }
     head.push_str(&format!("Content-Length: {}\r\n", resp.body.len()));
@@ -505,12 +530,73 @@ where
             }
             ReadOutcome::Request(req) => {
                 let close = req.wants_close();
-                let resp = handler(&req);
+                // A panicking handler answers 500 and the connection
+                // (and process) carries on, instead of the thread
+                // dying mid-response. The request was fully read, so
+                // keep-alive framing stays intact.
+                let resp = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    handler(&req)
+                })) {
+                    Ok(resp) => resp,
+                    Err(_) => {
+                        eprintln!("relay: handler panicked on {} {}", req.method, req.path);
+                        Response::error(500, "internal error")
+                    }
+                };
                 if write_response(&mut writer, Some(&req), &resp, close).is_err() || close {
                     return;
                 }
             }
         }
+    }
+}
+
+/// Bounds concurrent connections (thread per connection): beyond the
+/// cap the accept loop drops the stream instead of spawning unbounded
+/// threads for a connection flood. Permits release on drop.
+pub struct ConnectionLimiter {
+    active: std::sync::atomic::AtomicUsize,
+    max: usize,
+}
+
+/// One admitted connection; dropping it frees the slot.
+pub struct ConnectionPermit {
+    limiter: std::sync::Arc<ConnectionLimiter>,
+}
+
+impl ConnectionLimiter {
+    pub fn new(max: usize) -> ConnectionLimiter {
+        ConnectionLimiter {
+            active: std::sync::atomic::AtomicUsize::new(0),
+            max,
+        }
+    }
+
+    pub fn try_acquire(self: &std::sync::Arc<Self>) -> Option<ConnectionPermit> {
+        use std::sync::atomic::Ordering;
+        let mut current = self.active.load(Ordering::SeqCst);
+        loop {
+            if current >= self.max {
+                return None;
+            }
+            match self.active.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return Some(ConnectionPermit { limiter: std::sync::Arc::clone(self) }),
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+impl Drop for ConnectionPermit {
+    fn drop(&mut self) {
+        self.limiter
+            .active
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -567,5 +653,90 @@ mod tests {
         assert_eq!(req.query_param("q").as_deref(), Some("hello world"));
         assert_eq!(req.query_param("flag").as_deref(), Some(""));
         assert_eq!(req.query_param("missing"), None);
+    }
+
+    /// Drive handle_connection over a real socket pair; returns the
+    /// raw response bytes for everything sent in `wire`.
+    fn serve_wire<F>(wire: &[u8], handler: F) -> String
+    where
+        F: Fn(&Request) -> Response + Send + 'static,
+    {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            handle_connection(stream, handler);
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        client
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        client.write_all(wire).unwrap();
+        // Half-close so keep-alive reads see EOF after our requests.
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut out = Vec::new();
+        let _ = client.read_to_end(&mut out);
+        let _ = server.join();
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    #[test]
+    fn panicking_handler_answers_500_and_connection_survives() {
+        let out = serve_wire(
+            b"GET /boom HTTP/1.1\r\nHost: x\r\n\r\nGET /ok HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+            |req| {
+                if req.path == "/boom" {
+                    panic!("boom");
+                }
+                Response::error(200, "fine")
+            },
+        );
+        assert!(out.contains("500 Internal Server Error"), "{out}");
+        assert!(out.contains(r#"{"error":"internal error"}"#), "{out}");
+        assert!(out.contains("200 OK"), "{out}");
+    }
+
+    #[test]
+    fn blank_line_and_trailer_floods_are_rejected() {
+        let mut wire = Vec::new();
+        for _ in 0..(MAX_LEADING_BLANK_LINES + 5) {
+            wire.extend_from_slice(b"\r\n");
+        }
+        wire.extend_from_slice(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+        let out = serve_wire(&wire, |_| Response::error(200, "fine"));
+        assert!(out.contains("400 Bad Request"), "{out}");
+
+        let mut wire = Vec::new();
+        wire.extend_from_slice(
+            b"POST /x HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n",
+        );
+        for i in 0..(MAX_TRAILER_LINES + 5) {
+            wire.extend_from_slice(format!("X-T{i}: v\r\n").as_bytes());
+        }
+        wire.extend_from_slice(b"\r\n");
+        let out = serve_wire(&wire, |_| Response::error(200, "fine"));
+        assert!(out.contains("400 Bad Request"), "{out}");
+    }
+
+    #[test]
+    fn response_header_crlf_is_stripped() {
+        let out = serve_wire(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", |_| {
+            Response::new(200, "text/plain", b"hi".to_vec())
+                .header("Content-Disposition", "inline; filename=\"a\r\nInjected: 1\"")
+        });
+        assert!(!out.contains("\r\nInjected:"), "{out}");
+        assert!(out.contains("filename=\"aInjected: 1\""), "{out}");
+    }
+
+    #[test]
+    fn connection_limiter_caps_and_releases() {
+        let limiter = std::sync::Arc::new(ConnectionLimiter::new(2));
+        let a = limiter.try_acquire().expect("first");
+        let b = limiter.try_acquire().expect("second");
+        assert!(limiter.try_acquire().is_none());
+        drop(a);
+        let _c = limiter.try_acquire().expect("slot freed");
+        drop(b);
     }
 }

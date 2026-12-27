@@ -247,7 +247,7 @@ fn db(state: &AppState) -> ApiResult<&Db> {
 }
 
 fn settings(state: &AppState) -> Settings {
-    state.settings.read().expect("settings lock").clone()
+    crate::read_lock(&state.settings).clone()
 }
 
 // ---------- contact presentation helpers ----------
@@ -2403,7 +2403,7 @@ fn calendar_sync(state: &AppState) -> ApiResult<Response> {
     };
     let fetched_at = crate::db::now_iso();
     {
-        let mut s = state.settings.write().expect("settings lock");
+        let mut s = crate::write_lock(&state.settings);
         s.set("calendar", "lastSyncAt", json!(fetched_at));
         s.save(&state.config_path())?;
     }
@@ -2942,14 +2942,14 @@ fn settings_post(state: &AppState, req: &Request) -> ApiResult<Response> {
         }
     }
     {
-        let mut s = state.settings.write().expect("settings lock");
+        let mut s = crate::write_lock(&state.settings);
         s.merge_section(section, &vals);
         s.save(&state.config_path())?;
     }
     if section == "imap" {
         // Harvests came from the old mailbox.
-        *state.sent_cache.lock().expect("sent cache lock") = None;
-        *state.sms_cache.lock().expect("sms cache lock") = None;
+        *crate::lock(&state.sent_cache) = None;
+        *crate::lock(&state.sms_cache) = None;
     }
     Ok(json_resp(200, json!({ "ok": true })))
 }
@@ -2993,7 +2993,7 @@ fn google_token(state: &AppState) -> Result<String, GoogleFail> {
     let t = crate::google::refresh_access_token(&g.client_id, &g.client_secret, &g.refresh_token)?;
     let expires_at = crate::db::now_millis() as f64 + t.expires_in * 1000.0;
     {
-        let mut s = state.settings.write().expect("settings lock");
+        let mut s = crate::write_lock(&state.settings);
         s.set("google", "accessToken", json!(t.access_token));
         s.set("google", "expiresAt", json!(expires_at));
         s.save(&state.config_path()).map_err(|e| GoogleFail {
@@ -3020,7 +3020,7 @@ fn settings_test(state: &AppState, req: &Request) -> ApiResult<Response> {
         "matrix" => {
             let user_id = validate_matrix(&MatrixConfig::from_settings(&s))?;
             {
-                let mut w = state.settings.write().expect("settings lock");
+                let mut w = crate::write_lock(&state.settings);
                 w.set("matrix", "userId", json!(user_id));
                 w.save(&state.config_path())?;
             }
@@ -3032,7 +3032,7 @@ fn settings_test(state: &AppState, req: &Request) -> ApiResult<Response> {
             let email = crate::google::google_account_email(&token)
                 .map_err(|e| ApiError::Plain(e.message))?;
             {
-                let mut w = state.settings.write().expect("settings lock");
+                let mut w = crate::write_lock(&state.settings);
                 w.set("google", "email", json!(email));
                 w.save(&state.config_path())?;
             }
@@ -3099,7 +3099,7 @@ fn google_callback(state: &AppState, req: &Request) -> ApiResult<Response> {
         )
         .map_err(|e| e.message)?;
         let email = crate::google::google_account_email(&t.access_token).unwrap_or_default();
-        let mut w = state.settings.write().expect("settings lock");
+        let mut w = crate::write_lock(&state.settings);
         w.set("google", "accessToken", json!(t.access_token));
         if let Some(refresh) = &t.refresh_token {
             w.set("google", "refreshToken", json!(refresh));
@@ -3216,7 +3216,7 @@ fn import_contacts(state: &AppState, req: &Request) -> ApiResult<Response> {
 }
 
 fn google_disconnect(state: &AppState) -> ApiResult<Response> {
-    let mut w = state.settings.write().expect("settings lock");
+    let mut w = crate::write_lock(&state.settings);
     w.set("google", "accessToken", json!(""));
     w.set("google", "refreshToken", json!(""));
     w.set("google", "expiresAt", json!(0));
@@ -3233,7 +3233,7 @@ fn recent_sms_get(state: &AppState) -> ApiResult<Response> {
     }
     let now = crate::db::now_millis();
     let fresh = {
-        let cache = state.sms_cache.lock().expect("sms cache lock");
+        let cache = crate::lock(&state.sms_cache);
         cache
             .as_ref()
             .filter(|c| now - c.at_ms <= 5 * 60 * 1000)
@@ -3274,11 +3274,11 @@ fn recent_sms_get(state: &AppState) -> ApiResult<Response> {
                         )?;
                     }
                 }
-                *state.sms_cache.lock().expect("sms cache lock") = Some(c.clone());
+                *crate::lock(&state.sms_cache) = Some(c.clone());
                 c
             }
             Err(e) => {
-                *state.sms_cache.lock().expect("sms cache lock") = None;
+                *crate::lock(&state.sms_cache) = None;
                 return Ok(err_resp(502, &e.message));
             }
         },
@@ -3327,7 +3327,7 @@ fn sent_contacts_get(state: &AppState) -> ApiResult<Response> {
     }
     let now = crate::db::now_millis();
     let fresh = {
-        let cache = state.sent_cache.lock().expect("sent cache lock");
+        let cache = crate::lock(&state.sent_cache);
         cache
             .as_ref()
             .filter(|c| now - c.at_ms <= 5 * 60 * 1000)
@@ -3352,11 +3352,11 @@ fn sent_contacts_get(state: &AppState) -> ApiResult<Response> {
                             .map(|c| (c.name, c.email, c.count))
                             .collect(),
                     };
-                    *state.sent_cache.lock().expect("sent cache lock") = Some(c.clone());
+                    *crate::lock(&state.sent_cache) = Some(c.clone());
                     c
                 }
                 Err(e) => {
-                    *state.sent_cache.lock().expect("sent cache lock") = None;
+                    *crate::lock(&state.sent_cache) = None;
                     return Ok(err_resp(502, &e.message));
                 }
             }
@@ -3841,7 +3841,7 @@ pub fn poll_mail(state: &AppState) {
     }
     match poll_mail_inner(state, db, &s, &ImapConfig::from_settings(&s)) {
         Ok(()) => {
-            let mut last = state.last_poll.lock().expect("last_poll lock");
+            let mut last = crate::lock(&state.last_poll);
             last.mail = Some(crate::db::now_iso());
             last.mail_error = None;
             drop(last);
@@ -3855,7 +3855,7 @@ pub fn poll_mail(state: &AppState) {
             }
         }
         Err(e) => {
-            state.last_poll.lock().expect("last_poll lock").mail_error = Some(message_of(&e));
+            crate::lock(&state.last_poll).mail_error = Some(message_of(&e));
         }
     }
 }
@@ -4416,7 +4416,7 @@ pub fn poll_matrix_once(state: &AppState) {
         }
         Ok(())
     })();
-    let mut last = state.last_poll.lock().expect("last_poll lock");
+    let mut last = crate::lock(&state.last_poll);
     match outcome {
         Ok(()) => {
             last.matrix = Some(crate::db::now_iso());
@@ -4433,11 +4433,19 @@ pub fn poll_matrix_once(state: &AppState) {
 /// Threads are detached like the TS timers; each poll is internally
 /// error-swallowing (lastPoll / quiet skip), as in the TS.
 pub fn start_pollers(state: std::sync::Arc<AppState>) {
+    // Each iteration is panic-guarded: a panicking poll must not kill
+    // its thread and silently stop that channel until restart (the TS
+    // setInterval loops survive a throwing tick the same way).
+    fn guarded(name: &str, f: impl FnOnce()) {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err() {
+            eprintln!("relay: {name} poll panicked; continuing");
+        }
+    }
     {
         let state = std::sync::Arc::clone(&state);
         std::thread::spawn(move || loop {
             std::thread::sleep(std::time::Duration::from_secs(5));
-            poll_mail(&state);
+            guarded("mail", || poll_mail(&state));
             std::thread::sleep(std::time::Duration::from_secs(55));
         });
     }
@@ -4445,12 +4453,12 @@ pub fn start_pollers(state: std::sync::Arc<AppState>) {
         let state = std::sync::Arc::clone(&state);
         std::thread::spawn(move || loop {
             std::thread::sleep(std::time::Duration::from_secs(30));
-            poll_notes_folder(&state);
+            guarded("notes", || poll_notes_folder(&state));
             std::thread::sleep(std::time::Duration::from_secs(5 * 60 - 30));
         });
     }
     std::thread::spawn(move || loop {
-        poll_matrix_once(&state);
+        guarded("matrix", || poll_matrix_once(&state));
         std::thread::sleep(std::time::Duration::from_secs(2));
     });
 }
@@ -4835,7 +4843,7 @@ fn poll_post(state: &AppState) -> ApiResult<Response> {
         let _ = mail.join();
         let _ = matrix.join();
     });
-    let last = state.last_poll.lock().expect("last_poll lock").clone();
+    let last = crate::lock(&state.last_poll).clone();
     Ok(json_resp(
         200,
         json!({

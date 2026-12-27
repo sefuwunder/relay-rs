@@ -673,12 +673,24 @@ impl Db {
     /// Raw connection access for later units (commitments/nudges/ninep run
     /// their own queries against the same tables, as in TS via getDb()).
     pub fn with_conn<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-        let conn = self.conn.lock().expect("db lock");
+        let conn = self.lock();
         f(&conn)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
-        self.conn.lock().expect("db lock")
+        match self.conn.lock() {
+            Ok(conn) => conn,
+            Err(poisoned) => {
+                // A panic while holding the connection (e.g. inside the
+                // staged-promote transaction) must not wedge the DB:
+                // recover the guard and roll back any transaction the
+                // panicking code left open, so the next caller starts
+                // clean instead of silently joining it.
+                let conn = poisoned.into_inner();
+                let _ = conn.execute_batch("ROLLBACK");
+                conn
+            }
+        }
     }
 }
 
@@ -2766,6 +2778,32 @@ mod tests {
         assert!(db.get_conversation(&group.id).unwrap().is_some());
         assert_eq!(db.conversation_members(&group.id).unwrap().len(), 1);
         assert!(db.get_contact(&pal.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn poisoned_connection_lock_recovers_and_rolls_back() {
+        let db = std::sync::Arc::new(Db::open_in_memory().unwrap());
+        let db2 = std::sync::Arc::clone(&db);
+        // Panic while holding the connection inside an open
+        // transaction: the lock poisons and the transaction is left
+        // dangling, exactly like a panicking promote handler.
+        let panicked = std::thread::spawn(move || {
+            let _ = db2.with_conn(|conn| -> Result<()> {
+                conn.execute_batch("BEGIN IMMEDIATE")?;
+                conn.execute(
+                    "INSERT INTO kv (key, value) VALUES ('poison', 'x')",
+                    [],
+                )?;
+                panic!("boom inside transaction");
+            });
+        })
+        .join();
+        assert!(panicked.is_err());
+        // Next caller recovers the lock, the dangling transaction is
+        // rolled back (insert gone), and the DB is fully usable.
+        assert_eq!(db.kv_get("poison").unwrap(), "");
+        db.kv_set("after", "ok").unwrap();
+        assert_eq!(db.kv_get("after").unwrap(), "ok");
     }
 
     #[test]

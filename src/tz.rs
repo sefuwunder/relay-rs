@@ -668,7 +668,7 @@ pub fn load_zone(name: &str) -> Option<Arc<Zone>> {
     }
     static CACHE: OnceLock<Mutex<HashMap<String, Option<Arc<Zone>>>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(hit) = cache.lock().unwrap().get(name) {
+    if let Some(hit) = crate::lock(cache).get(name) {
         return hit.clone();
     }
     let mut found = None;
@@ -679,10 +679,7 @@ pub fn load_zone(name: &str) -> Option<Arc<Zone>> {
             break;
         }
     }
-    cache
-        .lock()
-        .unwrap()
-        .insert(name.to_string(), found.clone());
+    crate::lock(cache).insert(name.to_string(), found.clone());
     found
 }
 
